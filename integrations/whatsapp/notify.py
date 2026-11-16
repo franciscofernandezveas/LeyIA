@@ -4,6 +4,12 @@ Canal dual: WhatsApp (siempre) + correo por Gmail API (best-effort).
 El correo usa el scope `gmail.compose` del token OAuth compartido con
 tools/google_calendar.py y tools/google_mail.py.
 
+Cambio reciente:
+  - notify_booking() ahora muestra el teléfono del cliente en la alerta
+    de WhatsApp (línea 📞) y agrega el link wa.me para contacto directo,
+    igual que notify_new_lead() y notify_escalation(). La clave
+    `cliente_telefono` llega en el payload desde confirmar_y_crear (v8.9).
+
 Config:
   STUDIO_NOTIFY_EMAIL    → destinatario(s) del correo. Admite varios
                            separados por coma: "a@x.cl, b@y.cl"
@@ -210,7 +216,11 @@ def _send_alert_email(titulo: str, body: str) -> bool:
 
 
 def _send_booking_email(b: dict) -> bool:
-    """Booking → correo con plantilla rica (tabla con campos estructurados)."""
+    """Booking → correo con plantilla rica (tabla con campos estructurados).
+
+    La fila Teléfono depende de que el payload incluya `cliente_telefono`
+    (agregado en confirmar_y_crear v8.9); si falta la clave, get() → None
+    y la plantilla omite la fila silenciosamente."""
     if not STUDIO_NOTIFY_EMAILS:
         logger.debug("[notify] email skip: STUDIO_NOTIFY_EMAIL no configurada")
         return False
@@ -288,10 +298,12 @@ def notify_booking(booking: dict) -> bool:
     body = (
         "📅 *Nueva cita agendada*\n"
         f"👤 Cliente: {_clip(b.get('cliente_nombre'), 120)}\n"
+        f"📞 Teléfono: {_clip(b.get('cliente_telefono') or 'sin teléfono', 30)}\n"
         f"🗓️ Fecha: {_clip(b.get('fecha'), 20)}\n"
         f"⏰ Horario: {_clip(b.get('hora_inicio'), 10)} - {_clip(b.get('hora_fin'), 10)}\n"
         f"📍 Modalidad: {_clip(b.get('modalidad_label') or b.get('modalidad'), 60)}"
         + (f"\n🔗 {_clip(link, 200)}" if link else "")
+        + _wa_cliente(b.get("cliente_telefono"))
     )
     ok_wa = _send_alert("Nueva cita agendada", body)
     ok_email = _send_booking_email(b)

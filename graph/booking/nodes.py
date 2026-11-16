@@ -1,5 +1,12 @@
 """graph/booking/nodes.py — Acciones del sub-agente BOOKING.
 
+v8.9 — Fix notificaciones internas sin teléfono:
+  - confirmar_y_crear incluye `cliente_telefono` en el payload del booking.
+    Antes la clave no existía → `_send_booking_email()` recibía None y la
+    plantilla no renderizaba la fila Teléfono; el WhatsApp interno tampoco
+    lo mostraba. `_telefono_cliente(state)` deriva el número del thread_id
+    de WhatsApp (mismo origen que el camino HITL rechazado).
+
 v8.8 — Fix saludos reiterados:
   - responder_lateral incluye historial y la plantilla prohíbe saludar.
   - Todos los nodos que emiten burbujas levantan `asistente_presentado=True`
@@ -719,10 +726,16 @@ def confirmar_y_crear(state: AgentState) -> AgentState:
         hora_fin=evento.hora_fin, modalidad_linea=modalidad_linea,
         html_link=evento.html_link)
 
+    # v8.9: el payload ahora incluye cliente_telefono. Sin esta clave,
+    # _send_booking_email() recibía lead_telefono=None y la plantilla no
+    # renderizaba la fila Teléfono; notify_booking() tampoco lo mostraba
+    # en el WhatsApp interno. El número deriva del thread_id de WhatsApp
+    # (mismo origen ya usado en LeadCalendar y en el camino HITL rechazado).
     payload = {
         **evento.model_dump(),
         "cliente_nombre": state["lead_nombre"],
         "cliente_email": state["lead_email"],
+        "cliente_telefono": _telefono_cliente(state),
         "inicio_cita": elegido.isoformat(),
     }
 
