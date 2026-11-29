@@ -20,6 +20,9 @@ from .db.models import MessageRecord
 from .db.repository import mark_processed, register_message
 from .normalizer import WhatsAppMessage, _normalize_phone
 from .stt import transcribe_whatsapp_audio
+from .followup_worker import schedule_followup
+from .followup import is_optout
+from .db.followup_repository import opt_out
 
 logger = logging.getLogger("leyia-whatsapp")
 
@@ -138,11 +141,21 @@ async def process_message(msg: WhatsAppMessage) -> None:
         if text:
             await _persist_content(msg.message_id, text)
 
+    if is_optout(text):
+        await opt_out(msg)
+        await send_text(wa_id, "No recibirás más recordatorios automáticos. Puedes escribirnos cuando necesites atención.")
+        await mark_as_read(msg.message_id)
+        return
+
     if not text:
         await send_text(wa_id, MSG_ONLY_TEXT)
     else:
         reply = await run_agent(wa_id, text, msg.customer_name)
         await _deliver(wa_id, reply)
+        try:
+            await schedule_followup(msg, reply)
+        except Exception:
+            logger.exception("No se pudo programar followup")
 
     await mark_as_read(msg.message_id)
 
@@ -198,6 +211,7 @@ async def run_agent(wa_id: str, text: str, name: str | None) -> dict:
                 or "No pude generar una respuesta, ¿puedes repetir tu consulta?",
         "interactive": values.get("response_interactive"),
         "cta": values.get("response_cta"),
+        "followup_state": values if values.get("response") else {},
     }
 
 
@@ -298,7 +312,7 @@ async def _recover_pending() -> None:
             customer_phone=_normalize_phone(row.customer_phone),
             message_type=row.message_type,
             text=row.content,
-            timestamp="",
+            timestamp=str(int(row.meta_timestamp.timestamp())) if row.meta_timestamp else "",
         )
 
         lock = _locks.setdefault(msg.customer_phone, asyncio.Lock())

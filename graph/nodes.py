@@ -525,6 +525,8 @@ def receive_message(state: AgentState) -> AgentState:
             logger.info("[sesión] %s → %s: reset de flujo para thread=%s",
                         sid_prev, sid_actual, tid)
             updates.update(RESET_SESION_NUEVA)
+        if sid_prev != sid_actual:
+            updates["followup_risk"] = None
         updates["session_id"] = sid_actual
     # sid_actual None → BD caída: best-effort, seguir con el checkpoint tal cual.
 
@@ -636,6 +638,7 @@ def analyze_sentiment(state: AgentState) -> AgentState:
     ) or "(sin historial)"
 
     chain = prompt | with_structured_output(AnalisisResult)
+    classification_ok = True
     try:
         result: AnalisisResult = chain.with_retry(stop_after_attempt=2).invoke({
             "query": query,
@@ -645,6 +648,7 @@ def analyze_sentiment(state: AgentState) -> AgentState:
     except Exception as e:
         logger.warning("analyze_sentiment cayó a fallback: %s", e)
         result = fallback_analisis(str(e)[:120])
+        classification_ok = False
 
     route = compute_route(result)
     reason = result.reason
@@ -707,6 +711,8 @@ def analyze_sentiment(state: AgentState) -> AgentState:
 
     return {
         "sentiment": result.sentiment, "urgency": result.urgency,
+        "followup_risk": (True if state.get("followup_risk") is True or result.riesgo
+                          else False if classification_ok else None),
         "intent": result.intent, "category": result.category,
         "case_category": case_category,
         "clf_reason": reason, "route": route,

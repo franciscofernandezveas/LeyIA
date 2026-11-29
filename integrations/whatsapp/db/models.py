@@ -42,3 +42,5 @@ class MessageRecord(Base):
     thread_id: Mapped[Optional[str]] = mapped_column(
         Text, nullable=True, index=True
     )
+
+    meta_timestamp: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

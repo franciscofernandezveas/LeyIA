@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert
 from .connection import async_session
 from .models import MessageRecord
 from ..normalizer import WhatsAppMessage
+from ..followup import meta_time, is_optout
 from core.threads import wa_thread_id, normalize_thread_id
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,7 @@ async def register_message(message: WhatsAppMessage) -> str:
             message_type=message.message_type,
             content=message.text,
             thread_id=tid,
+            meta_timestamp=meta_time(message.timestamp),
         )
         .on_conflict_do_nothing(index_elements=["whatsapp_message_id"])
         .returning(MessageRecord.id)
@@ -112,6 +114,16 @@ async def register_message(message: WhatsAppMessage) -> str:
 
     async with async_session() as session:
         inserted = (await session.execute(stmt)).scalar_one_or_none()
+        if inserted is not None:
+            if is_optout(message.text):
+                await session.execute(text("""INSERT INTO whatsapp_followup_optouts(phone_number_id,customer_phone)
+                    VALUES (:pn,:phone) ON CONFLICT DO NOTHING"""), {"pn":message.phone_number_id,"phone":message.customer_phone})
+            await session.execute(text("""UPDATE whatsapp_followups SET status='cancelled',reason='new_inbound'
+                WHERE thread_id=:tid AND status='pending' AND source_wamid<>:wamid"""), {"tid":tid,"wamid":message.message_id})
+            await session.execute(text("""UPDATE whatsapp_followups SET responded_at=now()
+                WHERE thread_id=:tid AND status='sent' AND responded_at IS NULL
+                AND sent_at < :received AND :received <= sent_at + interval '24 hours'
+                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id::text=whatsapp_followups.session_id AND c.closed_at IS NULL)"""), {"tid":tid,"received":meta_time(message.timestamp)})
         await session.commit()
 
         if inserted is not None:

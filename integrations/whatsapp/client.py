@@ -305,3 +305,12 @@ async def mark_as_read(wamid: str) -> None:
         })
     except Exception:
         logger.warning("mark_as_read falló para %s", wamid, exc_info=True)
+
+
+async def send_followup_text(to: str, body: str) -> dict:
+    """Un solo envío; devuelve el wamid sin alterar send_text existente."""
+    body = _wa_clean(body)
+    if not body or len(body) > MAX_WA_LEN:
+        raise ValueError("Invalid followup text")
+    return await _post({"messaging_product":"whatsapp", "recipient_type":"individual",
+        "to":to,"type":"text","text":{"preview_url":False,"body":body}})

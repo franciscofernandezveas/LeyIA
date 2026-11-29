@@ -198,6 +198,7 @@ class AgentState(TypedDict, total=False):
     # --- Clasificación unificada (nodo analyze_sentiment) ---
     sentiment: SentimentLabel
     urgency: UrgencyLabel
+    followup_risk: bool | None  # riesgo conocido para elegibilidad de seguimiento
     intent: IntentLabel
     category: CategoryLabel
     case_category: CategoryLabel
