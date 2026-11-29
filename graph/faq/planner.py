@@ -1,5 +1,18 @@
 """graph/faq/planner.py — Decide qué hacer con la pregunta del usuario.
 
+v2.5 — CTA embebido de agenda + follow-up explícito:
+  - Nueva acción responder_y_ofrecer_agenda: orienta el caso de familia
+    primero y cierra con una invitación natural a agendar. No es el CTA
+    standalone; es parte de la respuesta informativa.
+  - Fast-path adicional _SEGUIMIENTO_INTERES: frases como "ok", "me
+    interesa", "cuéntame más" sin oferta previa → responder_y_ofrecer_agenda.
+    Convierte la aceptación ambigua en una oferta real en vez de perderla.
+  - El planner usa el ledger cta_agenda_ofrecida para decidir entre
+    responder_pregunta y responder_y_ofrecer_agenda (o degradar a
+    responder_pregunta si ya se ofreció recientemente).
+  - Política anti-repetición sigue vivo: nunca dos CTAs seguidos.
+  - El usuario que rechazó agenda ("aún no") nunca recibe follow-up.
+
 v2.4 — FIX "agendar forzado" (FAQ fast-path):
   - _AGENDAR_EXPLICITO deja de incluir "necesito un abogado" y "tomar mi
     caso"; esas frases las clasifica el padre como respuestas_faq y el
@@ -72,6 +85,18 @@ _AGENDAR_EXPLICITO = (
     "quiero asesoria", "coordinar una cita", "coordinar una asesoría",
 )
 
+# v2.5: frases de seguimiento/interés que justifican el CTA embebido.
+# No son "quiero agendar", pero son oportunidades para convertir.
+_SEGUIMIENTO_INTERES = (
+    "ok", "dale", "ya", "sí", "si", "me interesa", "cuéntame más",
+    "cuentame mas", "como hago eso", "y eso como se hace",
+    "necesito ayuda", "como lo hago", "está bien", "esta bien",
+)
+
+_INTERES_PENDIENTE = (
+    "me gustaría agendar", "podemos agendar", "quisiera agendar",
+    "cuando tengan hora", "me gustaría una asesoría",
+)
 
 _HUMANO_EXPLICITO = (
     "hablar con una ejecutiva", "hablar con una persona",
@@ -80,8 +105,6 @@ _HUMANO_EXPLICITO = (
     "hablar directamente con alguien", "quiero una ejecutiva",
     "puedo hablar con alguien", "hablar con alguien de verdad",
     "quiero hablar con un abogado",   # v2.3: desde _AGENDAR_EXPLICITO
-    # v2.4: rechazo explícito de la atención automatizada (coherente con la
-    # sección ESCALAMIENTO HUMANO del faq_system_prompt v4.2.0).
     "eres un bot", "eres un robot", "eres una ia",
     "no quiero un bot", "no quiero hablar con una maquina",
     "no quiero hablar con una máquina", "no quiero atencion automatica",
@@ -89,7 +112,6 @@ _HUMANO_EXPLICITO = (
 )
 
 # Patrones de negación inmediatamente anteriores a una keyword de agenda.
-# Detectan "no quiero agendar", "aún no quiero asesoría", etc.
 _NEGACION = (
     "no ", "no quiero ", "no voy a ", "no deseo ",
     "aún no ", "aun no ",
@@ -110,24 +132,30 @@ def _negada(q: str, kw: str) -> bool:
 
 def _fast_path(query: str) -> FAQDecision | None:
     q = query.lower().strip().rstrip("?").rstrip("!")
-    n_palabras = len(q.split())
 
-    # HUMANO primero (v2.2): las keywords son específicas; sin gate de largo.
+    # HUMANO primero (v2.2).
     if any(p in q for p in _HUMANO_EXPLICITO):
         return FAQDecision(accion="hablar_humano",
                            razon="solicitud explícita de contacto humano")
 
-    # AGENDAR segundo (v2.2/2.4): única forma del CTA standalone, con
-    # guarda anti-negación para no forzar la oferta cuando el cliente la
-    # rechaza explícitamente.
+    # SEGUIMIENTO DE INTERÉS (v2.5): ofrecer agenda embebida.
+    if any(p in q for p in _SEGUIMIENTO_INTERES + _INTERES_PENDIENTE):
+        return FAQDecision(
+            accion="responder_y_ofrecer_agenda",
+            razon="seguimiento de interés; se orienta y se ofrece agenda",
+        )
+
+    # AGENDAR explícito (v2.4/2.5): única vía al CTA standalone.
     if any(p in q and not _negada(q, p) for p in _AGENDAR_EXPLICITO):
         return FAQDecision(accion="sugerir_agendar",
                            razon="solicitud explícita de agendamiento")
 
     # SALUDO al final y con gate de largo (v2.2).
-    if n_palabras <= 8 and any(p in q for p in _SALUDO_PRESENTACION):
-        return FAQDecision(accion="responder_pregunta",
-                           razon="saludo, presentación o consulta general del estudio")
+    if len(q.split()) <= 8 and any(p in q for p in _SALUDO_PRESENTACION):
+        return FAQDecision(
+            accion="responder_pregunta",
+            razon="saludo, presentación o consulta general del estudio",
+        )
 
     return None
 
@@ -149,37 +177,36 @@ Historial reciente:
 Acciones posibles (devuelve UNA):
 - responder_pregunta: orientar con contenido (caso propio, proceso, costos,
   documentos, plazos, consecuencias). ACCIÓN DEFAULT y la más frecuente.
-  Incluye: describir el problema legal, preguntar "¿cómo se demanda?",
-  "¿cómo es el proceso?", "¿cómo pido rebaja?", costos, "necesito ayuda",
-  "necesito un abogado que tome mi caso" — todo sin pedir hora. El agente
-  orienta PRIMERO.
-- hablar_humano: pide EXPLÍCITAMENTE hablar con persona/ejecutiva real,
-  rechaza la atención automatizada, o acepta una oferta de contacto humano
-  previa.
+- responder_y_ofrecer_agenda: usar cuando la consulta es sobre un caso de
+  familia (pensión, visitas, divorcio) y la respuesta informativa puede
+  cerrarse con una invitación natural a agendar asesoría ("Si quiere, podemos
+  agendar una hora con una abogada para revisar su caso en detalle").
+  NO usar si ya ofreciste agenda en el turno anterior ni si el usuario
+  rechazó agendar. NO usar en temas puramente administrativos o saludos.
+- sugerir_agendar: SOLO si el usuario pidió EXPLÍCITAMENTE hora/cita/
+  asesoría. Esta acción es determinista y la controla el fast-path.
+- hablar_humano: pide EXPLÍCITAMENTE hablar con persona/ejecutiva real o
+  rechaza la atención automatizada.
 - fuera_de_dominio: nada relacionado con servicios legales.
 - pedir_clarificacion: SOLO si el mensaje es realmente incomprensible.
 
-NOTA DE CONTRATO (v2.4 — inquebrantable):
-- Tú (el planner LLM) NO tienes acción de agendamiento standalone. El CTA
-  standalone ("¿Le agendo?") solo se dispara por el fast-path determinista
-  cuando el usuario pide explícitamente hora/cita/asesoría.
-- Dentro de la respuesta orientativa, la asesoría se menciona como
-  información cuando el caso lo justifica ("en casos como el suyo..."), pero
-  eso NO es una invitación de cierre a agendar; es parte de orientar.
-- Si el último mensaje del asistente ya ofrecía agendar O contacto humano
-  (texto breve que termina en "¿Le interesa?" / "¿Cómo prefiere?"), NO
-  vuelvas a esa oferta como respuesta: este turno responde la nueva
-  consulta. La aceptación implícita ("sí", "dale") la gestiona el
-  clasificador padre, no tú.
+NOTA DE CONTRATO (v2.5):
+- responder_y_ofrecer_agenda es la forma de convertir orientación en
+  agendamiento sin ser invasivo. Responde primero, invita después.
+- NO vuelvas a ofrecer agenda si el asistente ya lo hizo en el último
+  mensaje (texto breve que termina en "¿Le interesa?" / "¿Cómo prefiere?").
+- La aceptación implícita ("sí", "dale") sin oferta previa la gestiona el
+  clasificador padre; tú responde la nueva consulta.
 
 Ejemplos normativos:
-- "mi ex no me paga la pensión hace 8 meses" → responder_pregunta
-- "¿cómo se hace para demandar? no sé de trámites" → responder_pregunta
+- "mi ex no me paga la pensión hace 8 meses" → responder_y_ofrecer_agenda
+- "¿cómo se hace para demandar? no sé de trámites" → responder_y_ofrecer_agenda
 - "¿cuánto cobran por demandar pensión?" → responder_pregunta
-- "me llegó demanda, ¿qué hago?" → responder_pregunta
-- "necesito un abogado que tome mi caso" → responder_pregunta
+- "me llegó demanda, ¿qué hago?" → responder_y_ofrecer_agenda
+- "necesito un abogado que tome mi caso" → responder_y_ofrecer_agenda
+- "quiero una cita" → sugerir_agendar
 - "no quiero agendar, solo información" → responder_pregunta
-- "quiero que me atienda una persona" → hablar_humano
+- "quiero hablar con un abogado" → hablar_humano
 - "eres un bot, pásame con alguien" → hablar_humano
 - "¿me recomiendan un contador?" → fuera_de_dominio
 
@@ -200,4 +227,21 @@ def faq_planner(state: AgentState) -> AgentState:
     decision = _fast_path(raw) or _decidir_llm(state)
     logger.info("[faq] acción=%s razon=%s", decision.accion,
                 decision.razon)
-    return {"faq_decision": decision.model_dump()}
+
+    # Política anti-repetición del CTA: si ya se ofreció recientemente,
+    # una nueva oferta se degrada a responder_pregunta.
+    ya_ofrecido = bool(state.get("cta_agenda_ofrecida"))
+    out: dict = {"faq_decision": decision.model_dump()}
+
+    if decision.accion in ("sugerir_agendar", "responder_y_ofrecer_agenda"):
+        if ya_ofrecido:
+            decision.accion = "responder_pregunta"
+            decision.razon = f"CTA ya ofrecido → degradado | {decision.razon}"
+            out["faq_decision"] = decision.model_dump()
+        else:
+            out["cta_agenda_ofrecida"] = True
+    elif decision.accion in ("responder_pregunta", "pedir_clarificacion"):
+        # Una respuesta sin CTA limpia el ledger; permite ofrecer después.
+        out["cta_agenda_ofrecida"] = False
+
+    return out

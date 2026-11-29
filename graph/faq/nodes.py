@@ -1,5 +1,14 @@
 """graph/faq/nodes.py — Acciones del sub-agente FAQ.
 
+v3.5 — CTA embebido + follow-up:
+  - Nuevo nodo responder_y_ofrecer_agenda: orienta desde RAG y cierra con
+    invitación natural a agendar ("Si quiere, podemos agendar..."). No es
+    CTA standalone; es la continuación de la orientación.
+  - El botón nativo de agenda acompaña la invitación para que el siguiente
+    turno del usuario clasifique limpio como agendar_asesoria.
+  - planner usa el ledger cta_agenda_ofrecida para evitar repetición.
+  - responder_pregunta limpia el ledger para permitir ofrecer después.
+
 v3.4 — Fix saludos reiterados:
   - El FAQ ya no decide por sí mismo cuándo presentarse: el sistema le
     entrega una instrucción de apertura computada ({instruccion_apertura}).
@@ -14,8 +23,8 @@ v3.2 — Fix #2 (auditoría): derivar_a_ejecutiva señala ROUTE_HANDOFF_CHOICE
        para intent=hablar_humano. Antes, el padre no honraba la señal y el
        cliente quedaba sin respuesta (route_post_faq caía en END por
        intake_resume=False). Ahora el nodo preguntar_preferencia_handoff
-       emite la elección "ficha breve vs contacto directo" tras el END del
-       subgrafo FAQ.
+       emite la elección "ficha breve (2 min) vs contacto directo" tras el
+       END del subgrafo FAQ.
 
 v3.1 — Importa helpers desde graph/utils.py (rompe ciclo graph.nodes↔faq).
 v3 — Integración con intake v11 (multi-burbuja / one-shot):
@@ -77,7 +86,6 @@ def responder_pregunta(state: AgentState) -> AgentState:
 
     tono = atn["tonos"].get(state.get("sentiment", "neutro"), atn["tonos"]["neutro"])
 
-    # ¿Ya nos presentamos? Flag primero; como defensa, historial AI.
     hay_historial_ai = any(
         getattr(m, "type", None) == "ai" for m in state.get("messages", [])
     )
@@ -147,6 +155,77 @@ def sugerir_agendar(state: AgentState) -> AgentState:
     }
 
 
+def responder_y_ofrecer_agenda(state: AgentState) -> AgentState:
+    """v3.5: orientación + invitación natural a agendar (CTA embebido).
+
+    Se orienta primero desde la respuesta RAG. Luego se añade una burbuja
+    opcional de cierre que ofrece agendar. El botón nativo acompaña la
+    invitación para que el siguiente turno del usuario clasifique limpio
+    como agendar_asesoria.
+
+    La invitación es siempre opcional: el usuario puede ignorarla y seguir
+    preguntando. Nunca es un cierre forzado.
+    """
+    atn = _cfg()["atencion"]
+
+    # Respuesta base igual que responder_pregunta
+    try:
+        docs = retrieve(state["query"], k=3)
+    except Exception as e:
+        logger.warning("[faq] retrieve falló: %s", e)
+        docs = []
+    context = "\n\n---\n\n".join(d.page_content for d in docs) or "Sin contexto."
+
+    tono = atn["tonos"].get(state.get("sentiment", "neutro"), atn["tonos"]["neutro"])
+
+    hay_historial_ai = any(
+        getattr(m, "type", None) == "ai" for m in state.get("messages", [])
+    )
+    ya_presentado = bool(state.get("asistente_presentado")) or hay_historial_ai
+
+    history = _recent_messages(state, k=7)[:-1]
+
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", atn["faq_system_prompt"]),
+        MessagesPlaceholder("history"),
+        ("human", "{query}"),
+    ])
+    try:
+        respuesta_info = (prompt | LLM).invoke({
+            "context": context,
+            "query": state["query"],
+            "history": history,
+            "tono": tono,
+            "instruccion_apertura": (
+                _INSTRUCCION_PRIMERA_VEZ if not ya_presentado
+                else _INSTRUCCION_YA_PRESENTADO
+            ),
+        }).content
+    except Exception as e:
+        logger.exception("[faq] LLM falló: %s", e)
+        respuesta_info = atn["faq_error"].format(wa_link=_wa_link())
+
+    # Burbuja de invitación embebida (CTA)
+    cta = atn.get(
+        "cta_agendar_embebido",
+        "Si quiere, podemos agendar una asesoría con una abogada para revisar "
+        "su caso en detalle. ¿Le gustaría ver horarios?",
+    )
+
+    response = f"{respuesta_info}\n\n{cta}"
+    bubbles = [respuesta_info, cta]
+
+    _guardar_ai(state, response)
+    return {
+        "response": response,
+        "response_bubbles": bubbles,
+        "response_interactive": _BOTON_AGENDAR,
+        "context": [d.page_content for d in docs],
+        "cta_agenda_ofrecida": True,
+        "messages": [AIMessage(content=response)],
+        "asistente_presentado": True,
+    }
+
 
 def derivar_a_ejecutiva(state: AgentState) -> AgentState:
     """El planner FAQ detectó pedido de humano dentro de la conversación.
@@ -159,10 +238,6 @@ def derivar_a_ejecutiva(state: AgentState) -> AgentState:
 
     No emite mensaje: la respuesta de ESTE turno la emite
     preguntar_preferencia_handoff inmediatamente después.
-
-    Se limpia intake_resume: si el cliente venía de una pausa lateral del
-    intake y aquí pidió humano, el flujo pasa por la bifurcación de handoff
-    en vez de reanudar la ficha mecánicamente.
     """
     return {
         "route": ROUTE_HANDOFF_CHOICE,
