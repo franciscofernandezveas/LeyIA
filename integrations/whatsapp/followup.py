@@ -1,11 +1,20 @@
 """Política determinista; sin efectos externos."""
 import os
 from datetime import datetime, timezone, timedelta
-from zoneinfo import ZoneInfo
 
 
-def enabled():
-    return os.getenv("FOLLOWUP_ENABLED", "false").lower() == "true"
+# Activación en código, sin nuevas variables de entorno.
+FOLLOWUP_ENABLED = True
+# Piloto: únicamente el teléfono de prueba. None habilita todos los contactos.
+FOLLOWUP_ALLOWED_PHONES = frozenset({"56954988257"})
+
+
+def enabled() -> bool:
+    return FOLLOWUP_ENABLED
+
+
+def contact_enabled(phone: str) -> bool:
+    return FOLLOWUP_ALLOWED_PHONES is None or phone in FOLLOWUP_ALLOWED_PHONES
 
 
 def meta_time(raw):
@@ -26,18 +35,26 @@ def booking_deadline(state):
         return None
 
 
+def exclusion_reason(state):
+    answers = state.get("intake_respuestas") or {}
+    checks = (
+        (not state.get("session_id"), "missing_session"),
+        (state.get("closed"), "closed"),
+        (state.get("followup_risk") is not False, "risk_true_or_unknown"),
+        (state.get("urgency") not in ("media", "baja"), "urgency_high_or_unknown"),
+        (state.get("intake_completado"), "intake_completed"),
+        (state.get("intake_exit") in ("end", "pausa", "handoff", "cta_cierre"), "intake_exit"),
+        (answers.get("consentimiento_datos") is False, "consent_denied"),
+        (answers.get("detenido") is True, "detention"),
+        (state.get("booking"), "existing_booking_state"),
+    )
+    return next((reason for blocked, reason in checks if blocked), None)
+
+
 def plan(state):
-    if (not state.get("session_id") or state.get("closed")
-        or state.get("followup_risk") is not False
-        or state.get("urgency") not in ("media", "baja")
-        or state.get("intake_completado")
-        or state.get("intake_exit") in ("end", "pausa", "handoff", "cta_cierre")
-        or (state.get("intake_respuestas") or {}).get("consentimiento_datos") is False
-        or (state.get("intake_respuestas") or {}).get("detenido") is True):
+    if exclusion_reason(state):
         return None
     stage = state.get("booking_stage")
-    if state.get("booking"):
-        return None
     if stage in ("captura_nombre", "captura_email", "captura_modalidad", "propuesta"):
         if state.get("route") != "agendar_asesoria":
             return None
@@ -52,11 +69,6 @@ def plan(state):
 def schedule_times(inbound, now, delay):
     expires = inbound + timedelta(hours=22)
     due = now + timedelta(minutes=delay)
-    local = due.astimezone(ZoneInfo("America/Santiago"))
-    if local.hour < 9:
-        due = local.replace(hour=9, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
-    elif local.hour >= 20:
-        due = (local + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
     return (due, expires) if due < expires else None
 
 
