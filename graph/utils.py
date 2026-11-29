@@ -466,5 +466,4 @@ def _upsert_conversacion_abierta(thread_id: str) -> None:
     upsert_conversation(
         thread_id=thread_id,
         channel=_canal_desconocido(thread_id),
-        status="open",
     )

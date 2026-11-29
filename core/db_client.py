@@ -10,8 +10,8 @@ Persiste:
 
 Regla de oro SQL (psycopg3): un parámetro NUNCA debe aparecer más de una
 vez en la misma sentencia sin CAST, o PostgreSQL lanza AmbiguousParameter.
-Por eso las banderas derivadas (effective_status / category_is_specific /
-nuevo_ciclo) se computan en Python y se pasan como parámetros distintos.
+Por eso las banderas derivadas (category_is_specific / nuevo_ciclo)
+se computan en Python y se pasan como parámetros distintos.
 
 Todas las operaciones son best-effort: no lanzan excepción hacia el grafo.
 
@@ -20,7 +20,10 @@ Nota driver: psycopg3. Tras el pooler en modo transacción los prepared
 el engine se crea con prepare_threshold=None — mismo criterio que
 core.persistence.build_postgres_checkpointer.
 
-REQUIERE migración (ver migración bookings/escalaciones):
+REQUIERE migración (migración_001_booking_status.sql):
+  - CREATE TYPE booking_status AS ENUM ('confirmed','cancelled','no_show','completed')
+  - bookings: ADD COLUMN status booking_status NOT NULL DEFAULT 'confirmed'
+  - bookings: ADD COLUMN cancelled_at timestamptz NULL
   - bookings: DROP unique(thread_id); ADD unique(evento_id)
   - escalations: DROP unique(thread_id); ADD unique parcial
     (conversation_id, motivo) WHERE conversation_id IS NOT NULL
@@ -28,11 +31,12 @@ REQUIERE migración (ver migración bookings/escalaciones):
 import json
 import logging
 import os
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.pool import QueuePool
 
 from core.threads import normalize_thread_id
@@ -128,10 +132,9 @@ def upsert_conversation(
     """
     Actualiza la conversación ACTIVA (o crea una nueva).
 
-    Reglas de status:
-      - closed=True sin status explícito → 'closed'.
-      - Caso contrario → se respeta el status que venga (o el actual).
-      - INSERT fallback: default 'open'.
+    Conserva 'agendado' en la sesión activa y aplica los demás cambios.
+    Sin status explícito, conserva el actual o usa 'open' al insertar.
+    closed=True registra el cierre en closed_at.
     """
     try:
         thread_id = normalize_thread_id(thread_id)
@@ -139,11 +142,6 @@ def upsert_conversation(
         meta["updated_at"] = _now()
         if closed:
             meta["closed_at"] = _now()
-
-        # --- Cómputo en Python (evita AmbiguousParameter de psycopg3) ---
-        effective_status = status
-        if closed and status is None:
-            effective_status = "closed"
 
         # Bandera "la categoría nueva es específica" (≠ 'otro'/'consulta_general')
         category_is_specific = (
@@ -161,7 +159,10 @@ def upsert_conversation(
                         THEN COALESCE(:channel, channel)
                         ELSE channel
                     END,
-                    status = COALESCE(:status, status),
+                    status = CASE
+                        WHEN status = 'agendado' THEN status
+                        ELSE COALESCE(:status, status)
+                    END,
                     intent_first = COALESCE(intent_first, :intent),
                     category = CASE
                         WHEN category IS NULL
@@ -184,7 +185,7 @@ def upsert_conversation(
                 {
                     "thread_id": thread_id,
                     "channel": _safe(channel),
-                    "status": _safe(effective_status),
+                    "status": _safe(status),
                     "intent": _safe(intent),
                     "category": _safe(category),
                     "category_is_specific": category_is_specific,
@@ -200,21 +201,22 @@ def upsert_conversation(
                     text("""
                     INSERT INTO conversations
                         (thread_id, channel, status, intent_first, category,
-                         summary, metadata, created_at, updated_at)
+                         summary, metadata, created_at, updated_at, closed_at)
                     VALUES (:thread_id, :channel,
                             COALESCE(:status, 'open'),
                             :intent, :category,
                             :summary, CAST(:metadata_json AS jsonb),
-                            now(), now())
+                            now(), now(), CASE WHEN :closed THEN now() END)
                     """),
                     {
                         "thread_id": thread_id,
                         "channel": _safe(channel),
-                        "status": _safe(effective_status),
+                        "status": _safe(status),
                         "intent": _safe(intent),
                         "category": _safe(category),
                         "summary": _safe(summary),
                         "metadata_json": json.dumps(meta, ensure_ascii=False),
+                        "closed": bool(closed),
                     },
                 )
 
@@ -253,7 +255,7 @@ def insert_message(
                     "thread_id": thread_id,
                     "role": role,
                     "content": _safe(content),
-                    "route": _safe(route),
+                    "route": route,
                     "sentiment": _safe(sentiment),
                     "urgency": _safe(urgency),
                     "intent": _safe(intent),
@@ -280,26 +282,6 @@ def upsert_lead(
     completed: bool = False,
     notificar_crm: bool = True,
 ) -> None:
-    """
-    Una ficha ACTIVA por thread_id. Si la ficha anterior ya se completó y
-    el intake llega desde OTRA sesión de conversación, se inicia un ciclo
-    nuevo: el caso anterior se archiva en metadata['casos_anteriores'] y
-    completed_at se reinicia (→ la nueva ficha completa vuelve a notificar).
-
-    v1.1 (fix #10, auditoría) — Parámetro notificar_crm:
-      - True (default): comportamiento histórico. Al completarse la ficha
-        (primera vez del ciclo), dispara notify_new_lead (WA) +
-        insert_escalation('ficha_completada', silenciosa).
-      - False: persiste el lead con completed_at=now() pero NO dispara
-        ninguna notificación. Usado por _completar_ficha del intake, porque
-        route_post_intake SIEMPRE envía intake_completado=True a
-        ROUTE_HANDOFF en el mismo turno y handoff_humano es el emisor único
-        (notify_escalation + email + sync_lead). Antes había doble WA por
-        el mismo lead.
-      - ⚠️ Si en el futuro se añade un flujo "ficha completa → END" (sin
-        handoff inmediato), ese call site debe usar notificar_crm=True
-        (explícito) para que el equipo reciba el aviso.
-    """
     try:
         thread_id = normalize_thread_id(thread_id)
         r = intake_respuestas or {}
@@ -324,7 +306,6 @@ def upsert_lead(
                 {"thread_id": thread_id},
             ).fetchone()
 
-            # Ciclo nuevo: ficha anterior completada Y otra sesión activa
             nuevo_ciclo = (
                 prev is not None
                 and prev.completed_at is not None
@@ -393,16 +374,6 @@ def upsert_lead(
             )
             conn.commit()
 
-        # Primera vez que se completa este ciclo → notificar + escalación silenciosa
-            # Primera vez que se completa este ciclo → notificar (si corresponde)
-        # + fila silenciosa en escalations.
-        #
-        # v1.1 (fix #10): se añade el flag notificar_crm para suprimir la
-        # notificación cuando un nodo posterior (handoff_humano) será el
-        # emisor único. Antes, la combinación _completar_ficha + handoff_humano
-        # en el mismo turno producía doble WA (notify_new_lead +
-        # notify_escalation) por el mismo evento — la ejecutiva recibía
-        # ≥2 WhatsApp + email redundantes por lead.
         if completed and not ya_notificado:
             if notificar_crm:
                 from integrations.whatsapp.notify import notify_new_lead
@@ -415,13 +386,6 @@ def upsert_lead(
                     "etapa_proceso": r.get("etapa_proceso"),
                 })
 
-                # Registro silencioso: si el cliente desaparece sin decidir,
-                # la abogada aún lo ve en su cola de trabajo. Solo tiene
-                # sentido si notificar_crm=True — con False, el nodo
-                # posterior (handoff_humano) crea su propia fila
-                # (hablar_abogada o contacto_directo), por lo que el summary
-                # "está considerando" (incorrecto en el escenario de handoff
-                # inmediato) se omite aquí.
                 insert_escalation(
                     thread_id=thread_id,
                     summary="Cliente completó la ficha y está considerando "
@@ -429,7 +393,7 @@ def upsert_lead(
                     motivo="ficha_completada",
                     notificar=False,
                 )
-    
+
     except Exception as e:
         logger.exception("[db] upsert_lead falló: %s", e)
 
@@ -443,19 +407,6 @@ def insert_escalation(
     motivo: str = "hablar_abogada",
     notificar: bool = True,
 ) -> bool:
-    """
-    Una escalación por (conversación, motivo) — NO por thread_id.
-
-    Devuelve True si la notif quedó enviada (o no hacía falta).
-
-    motivo:    'ficha_completada' | 'hablar_abogada' | 'derivacion_parcial'
-    notificar: True → envía WhatsApp si esta fila no fue notificada antes.
-               False → solo upserta la fila (silencioso).
-
-    Comportamiento: el mismo cliente que escala en la sesión A y luego en
-    la sesión B genera 2 filas y 2 notificaciones. Dos escalaciones con el
-    mismo motivo dentro de la misma sesión → 1 fila, 1 notificación.
-    """
     try:
         thread_id = normalize_thread_id(thread_id)
         motivo = motivo or "hablar_abogada"
@@ -493,7 +444,6 @@ def insert_escalation(
         if not notificar or ya_notificado:
             return True
 
-        # Teléfono del cliente (best-effort)
         try:
             with _get_engine().connect() as conn:
                 r = conn.execute(
@@ -514,7 +464,6 @@ def insert_escalation(
         if ok and esc_id is not None:
             with _get_engine().connect() as conn:
                 conn.execute(
-                    # Por FILA, no por thread: cada escalación lleva su propio flag
                     text("UPDATE escalations SET notificado_whatsapp = true "
                          "WHERE id = :id"),
                     {"id": esc_id},
@@ -529,105 +478,377 @@ def insert_escalation(
 # ---------------------------------------------------------------------------
 # BOOKINGS / AGENDA
 # ---------------------------------------------------------------------------
-def insert_booking(
+@contextmanager
+def booking_confirmation(thread_id: str):
+    """Serializa las confirmaciones del hilo hasta guardar la cita."""
+    with _get_engine().begin() as conn:
+        conn.execute(
+            text("""
+                SELECT pg_advisory_xact_lock(
+                    hashtextextended(:lock_key, 0)
+                )
+            """),
+            {"lock_key": f"booking:{normalize_thread_id(thread_id)}"},
+        )
+        yield conn
+
+
+def get_booking_for_confirmation(
+    conn: Connection,
     thread_id: str,
-    booking: dict,
-) -> None:
-    """
-    Una fila por evento_id de Google Calendar — NO por thread_id.
+    inicio_elegido: datetime,
+) -> dict | None:
+    """Prioriza la misma hora y luego la cita futura más próxima.
 
-    El caller (graph/booking/nodes.py::confirmar_y_crear) crea el evento en
-    GCal PRIMERO y pasa el evento_id real. Sin evento_id no se inserta ni
-    se notifica (guard defensivo).
-
-    Notificación exactly-once *best-effort*: claim atómico por fila, con
-    rollback si Meta rechaza.
+    Filtra por bookings.status = 'confirmed' (fuente de verdad), no por
+    cancelled_at IS NULL. Así una cita con status 'no_show' o 'completed'
+    tampoco se considera vigente, aunque no tenga cancelled_at.
     """
+    booking = conn.execute(
+        text("""
+            SELECT b.id, b.evento_id, b.inicio_cita,
+                   b.hora_fin, b.modalidad, b.meet_link, b.html_link
+            FROM bookings b
+            CROSS JOIN (
+                SELECT CAST(:inicio_elegido AS timestamptz) AS inicio
+            ) elegido
+            WHERE b.thread_id = :tid
+              AND b.status = 'confirmed'
+              AND (
+                  b.inicio_cita > now()
+                  OR (
+                      b.inicio_cita = elegido.inicio
+                      AND b.created_at >= now() - interval '10 minutes'
+                  )
+              )
+            ORDER BY CASE WHEN b.inicio_cita = elegido.inicio THEN 0 ELSE 1 END,
+                     b.inicio_cita, b.id
+            LIMIT 1
+        """),
+        {
+            "tid": normalize_thread_id(thread_id),
+            "inicio_elegido": inicio_elegido,
+        },
+    ).mappings().first()
+    return dict(booking) if booking is not None else None
+
+
+def get_last_booking_id(conn: Connection, thread_id: str) -> str | None:
+    """Identifica el último booking persistido, de cualquier status.
+
+    Se usa para generar un evento_id estable cuando el usuario cambia de
+    horario antes de persistir. No filtra por status porque el hash necesita
+    estabilidad frente a cancelaciones y reagendamientos previos.
+    """
+    row = conn.execute(
+        text("""
+            SELECT id
+            FROM bookings
+            WHERE thread_id = :tid
+            ORDER BY created_at DESC NULLS LAST, id DESC
+            LIMIT 1
+        """),
+        {"tid": normalize_thread_id(thread_id)},
+    ).fetchone()
+    return str(row[0]) if row is not None else None
+
+
+def persist_booking(conn: Connection, thread_id: str, booking: dict) -> None:
+    """Guarda el evento confirmado dentro de la transacción del llamador.
+
+    Si el evento_id ya existe con status 'cancelled', lo "revive" a
+    'confirmed' y limpia cancelled_at. Esto cubre el caso de reagendar
+    sobre el mismo evento_id tras una cancelación previa.
+    """
+    b = booking
+    evento_id = _safe(b.get("evento_id"))
+    if not evento_id:
+        raise ValueError("La cita requiere un evento_id")
+
+    conn.execute(
+        text(f"""
+            INSERT INTO bookings
+                (conversation_id, thread_id, lead_id, evento_id, fecha,
+                 hora_inicio, hora_fin, modalidad, meet_link, html_link,
+                 cliente_nombre, cliente_email, inicio_cita,
+                 status, cancelled_at, created_at)
+            SELECT
+                ({_CONV_ID_SQL}),
+                :thread_id,
+                (SELECT l.id FROM leads l
+                 WHERE l.thread_id = :thread_id
+                 ORDER BY l.created_at DESC LIMIT 1),
+                :evento_id, :fecha, :hora_inicio, :hora_fin, :modalidad,
+                :meet_link, :html_link, :cliente_nombre, :cliente_email,
+                CAST(:inicio_cita AS timestamptz),
+                'confirmed', NULL, now()
+            ON CONFLICT (evento_id) DO UPDATE SET
+                fecha = EXCLUDED.fecha,
+                hora_inicio = EXCLUDED.hora_inicio,
+                hora_fin = EXCLUDED.hora_fin,
+                modalidad = EXCLUDED.modalidad,
+                meet_link = EXCLUDED.meet_link,
+                html_link = EXCLUDED.html_link,
+                cliente_nombre = COALESCE(EXCLUDED.cliente_nombre, bookings.cliente_nombre),
+                cliente_email = COALESCE(EXCLUDED.cliente_email, bookings.cliente_email),
+                inicio_cita = COALESCE(EXCLUDED.inicio_cita, bookings.inicio_cita),
+                lead_id = COALESCE(bookings.lead_id, EXCLUDED.lead_id),
+                status = 'confirmed',
+                cancelled_at = NULL
+        """),
+        {
+            "thread_id": normalize_thread_id(thread_id),
+            "evento_id": evento_id,
+            "fecha": _safe(b.get("fecha")),
+            "hora_inicio": _safe(b.get("hora_start") or b.get("hora_inicio")),
+            "hora_fin": _safe(b.get("hora_end") or b.get("hora_fin")),
+            "modalidad": _safe(b.get("modalidad_label") or b.get("modalidad")),
+            "meet_link": _safe(b.get("meet_link")),
+            "html_link": _safe(b.get("html_link")),
+            "cliente_nombre": _safe(b.get("cliente_nombre")),
+            "cliente_email": _safe(b.get("cliente_email")),
+            "inicio_cita": b.get("inicio_cita"),
+        },
+    )
+
+
+def mark_booking_conversion(conn: Connection, evento_id: str) -> None:
+    """Marca conversations.status='agendado' si el booking está confirmado.
+
+    Filtra por b.status='confirmed' para no marcar conversión sobre citas
+    canceladas o futuras completadas.
+    """
+    conn.execute(
+        text("""
+            UPDATE conversations c
+            SET status = 'agendado', updated_at = now()
+            FROM bookings b
+            WHERE b.evento_id = :evento_id
+              AND b.conversation_id = c.id
+              AND b.status = 'confirmed'
+              AND c.status IS DISTINCT FROM 'agendado'
+        """),
+        {"evento_id": evento_id},
+    )
+
+
+# ---------------------------------------------------------------------------
+# CANCELACIONES (Fix E)
+# ---------------------------------------------------------------------------
+def _cancel_booking_in_tx(conn: Connection, evento_id: str) -> bool:
+    """Marca la cita como cancelada dentro de la transacción del llamador.
+
+    Devuelve True si había una cita vigente que fue cancelada, False si
+    no existía o ya no estaba en estado 'confirmed'.
+    """
+    row = conn.execute(
+        text("""
+            UPDATE bookings
+            SET status = 'cancelled',
+                cancelled_at = now()
+            WHERE evento_id = :eid
+              AND status = 'confirmed'
+            RETURNING id
+        """),
+        {"eid": evento_id},
+    ).fetchone()
+    return row is not None
+
+
+def _reabrir_conversacion_si_no_quedan_citas(conn: Connection, thread_id: str) -> None:
+    """Vuelve conversations.status a 'open' si no quedan citas vigentes.
+
+    Opción 1 (recomendada): el lead sigue vivo para follow-up.
+    Solo toca la conversación activa (closed_at IS NULL).
+    """
+    conv = conn.execute(
+        text("""
+            SELECT id FROM conversations
+            WHERE thread_id = :tid AND closed_at IS NULL
+            ORDER BY created_at DESC LIMIT 1
+        """),
+        {"tid": normalize_thread_id(thread_id)},
+    ).fetchone()
+    if conv is None:
+        return
+
+    conv_id = str(conv[0])
+    remaining = conn.execute(
+        text("""
+            SELECT 1 FROM bookings
+            WHERE conversation_id = :cid
+              AND status = 'confirmed'
+              AND inicio_cita > now()
+            LIMIT 1
+        """),
+        {"cid": conv_id},
+    ).fetchone()
+
+    if remaining is None:
+        conn.execute(
+            text("""
+                UPDATE conversations
+                SET status = 'open',
+                    updated_at = now()
+                WHERE id = :cid
+                  AND status = 'agendado'
+            """),
+            {"cid": conv_id},
+        )
+
+
+def cancel_booking(thread_id: str, evento_id: str) -> bool:
+    """Cancela el evento en Google Calendar y luego marca la BD.
+
+    Orden: Calendar primero, BD después. Si Calendar falla, la cita
+    permanece viva en BD para poder reintentar.
+
+    Si era la última cita vigente del hilo, vuelve conversations.status
+    a 'open' (Opción 1 recomendada).
+
+    Returns:
+        True si el booking existía y fue marcado como cancelado.
+    """
+    from tools.google_calendar import cancelar_evento
+
+    if not cancelar_evento(evento_id):
+        logger.warning(
+            "[booking] no se canceló evento %s en Calendar; BD se mantiene intacta",
+            evento_id,
+        )
+        return False
+
     try:
-        thread_id = normalize_thread_id(thread_id)
-        b = booking or {}
-        evento_id = _safe(b.get("evento_id"))
+        with _get_engine().begin() as conn:
+            cancelado = _cancel_booking_in_tx(conn, evento_id)
+            if cancelado:
+                _reabrir_conversacion_si_no_quedan_citas(conn, thread_id)
+            return cancelado
+    except Exception:
+        logger.exception("[db] cancel_booking falló para evento %s", evento_id)
+        return False
 
-        if not evento_id:
-            logger.error(
-                "[db] insert_booking sin evento_id para thread=%s — se omite. "
-                "El caller debió crear el evento en GCal primero.",
-                thread_id,
-            )
-            return
 
+def cancelar_bookings_duplicados(thread_id: str, evento_id_actual: str) -> None:
+    """Cancela otras citas confirmadas del mismo thread.
+
+    Cubre el caso heredado: si por alguna vía se crea un evento nuevo
+    mientras otro booking confirmado sigue vivo, el anterior se anula en
+    Calendar y BD.
+    """
+    from tools.google_calendar import cancelar_evento
+
+    try:
         with _get_engine().connect() as conn:
-            conn.execute(
-                text(f"""
-                INSERT INTO bookings
-                    (conversation_id, thread_id, lead_id, evento_id, fecha,
-                     hora_inicio, hora_fin, modalidad, meet_link, html_link,
-                     cliente_nombre, cliente_email, inicio_cita, created_at)
-                SELECT
-                    ({_CONV_ID_SQL}),
-                    :thread_id,
-                    (SELECT l.id FROM leads l
-                     WHERE l.thread_id = :thread_id
-                     ORDER BY l.created_at DESC LIMIT 1),
-                    :evento_id, :fecha, :hora_inicio, :hora_fin, :modalidad,
-                    :meet_link, :html_link, :cliente_nombre, :cliente_email,
-                    CAST(:inicio_cita AS timestamptz), now()
-                ON CONFLICT (evento_id) DO UPDATE SET
-                    fecha = :fecha,
-                    hora_inicio = :hora_inicio,
-                    hora_fin = :hora_fin,
-                    modalidad = :modalidad,
-                    meet_link = :meet_link,
-                    html_link = :html_link,
-                    cliente_nombre = COALESCE(:cliente_nombre, bookings.cliente_nombre),
-                    cliente_email = COALESCE(:cliente_email, bookings.cliente_email),
-                    inicio_cita = COALESCE(CAST(:inicio_cita AS timestamptz),
-                                           bookings.inicio_cita),
-                    lead_id = COALESCE(bookings.lead_id, EXCLUDED.lead_id)
+            rows = conn.execute(
+                text("""
+                    SELECT evento_id
+                    FROM bookings
+                    WHERE thread_id = :tid
+                      AND status = 'confirmed'
+                      AND evento_id <> :eid
                 """),
                 {
-                    "thread_id": thread_id,
+                    "tid": normalize_thread_id(thread_id),
+                    "eid": evento_id_actual,
+                },
+            ).fetchall()
+            conn.commit()
+    except Exception:
+        logger.exception("[db] cancelar_bookings_duplicados: fallo al buscar duplicados")
+        return
+
+    if not rows:
+        return
+
+    for (evento_id,) in rows:
+        if cancelar_evento(evento_id):
+            try:
+                with _get_engine().begin() as conn:
+                    _cancel_booking_in_tx(conn, evento_id)
+            except Exception:
+                logger.exception(
+                    "[db] no se pudo marcar cancelled duplicado %s", evento_id
+                )
+
+    # Si al limpiar duplicados no queda ninguna cita vigente, reabrir conversación.
+    try:
+        with _get_engine().begin() as conn:
+            _reabrir_conversacion_si_no_quedan_citas(conn, thread_id)
+    except Exception:
+        logger.exception("[db] fallo reabrir conversación tras limpiar duplicados")
+
+
+def notify_persisted_booking(thread_id: str, booking: dict) -> None:
+    """Vincula el lead si se creó después y reclama la notificación."""
+    evento_id = _safe(booking.get("evento_id"))
+
+    try:
+        with _get_engine().begin() as conn:
+            conn.execute(
+                text("""
+                    UPDATE bookings b
+                    SET lead_id = (
+                        SELECT l.id
+                        FROM leads l
+                        WHERE l.thread_id = :thread_id
+                        ORDER BY l.created_at DESC LIMIT 1
+                    )
+                    WHERE b.evento_id = :evento_id AND b.lead_id IS NULL
+                """),
+                {
+                    "thread_id": normalize_thread_id(thread_id),
                     "evento_id": evento_id,
-                    "fecha": _safe(b.get("fecha")),
-                    "hora_inicio": _safe(b.get("hora_start") or b.get("hora_inicio")),
-                    "hora_fin": _safe(b.get("hora_end") or b.get("hora_fin")),
-                    "modalidad": _safe(b.get("modalidad_label") or b.get("modalidad")),
-                    "meet_link": _safe(b.get("meet_link")),
-                    "html_link": _safe(b.get("html_link")),
-                    "cliente_nombre": _safe(b.get("cliente_nombre")),
-                    "cliente_email": _safe(b.get("cliente_email")),
-                    "inicio_cita": b.get("inicio_cita"),
                 },
             )
-            conn.commit()
-
-        # Claim atómico: solo un worker envía la notificación por evento_id.
-        with _get_engine().connect() as conn:
             claim = conn.execute(
                 text("""
                     UPDATE bookings
-                       SET notificado_whatsapp = true
-                     WHERE evento_id = :eid
-                       AND notificado_whatsapp = false
+                    SET notificado_whatsapp = true
+                    WHERE evento_id = :eid
+                      AND notificado_whatsapp = false
+                      AND status = 'confirmed'
                     RETURNING id
                 """),
                 {"eid": evento_id},
             ).fetchone()
-            conn.commit()
 
         if claim is None:
-            return   # ya notificado por otro intento / worker
+            return
 
-        from integrations.whatsapp.notify import notify_booking
-        if not notify_booking(b):
-            # Meta falló → liberar claim para reintento futuro.
-            with _get_engine().connect() as conn:
+        try:
+            from integrations.whatsapp.notify import notify_booking
+
+            enviado = notify_booking(booking)
+        except Exception:
+            logger.exception("[db] notificación de booking falló")
+            enviado = False
+
+        if not enviado:
+            with _get_engine().begin() as conn:
                 conn.execute(
-                    text("UPDATE bookings SET notificado_whatsapp = false "
-                         "WHERE evento_id = :eid"),
+                    text("""
+                        UPDATE bookings
+                        SET notificado_whatsapp = false
+                        WHERE evento_id = :eid
+                    """),
                     {"eid": evento_id},
                 )
-                conn.commit()
+    except Exception:
+        logger.exception("[db] notify_persisted_booking falló")
 
-    except Exception as e:
-        logger.exception("[db] insert_booking falló: %s", e)
+
+def insert_booking(thread_id: str, booking: dict) -> None:
+    """Mantiene la interfaz best-effort para los llamadores existentes."""
+    try:
+        with _get_engine().begin() as conn:
+            persist_booking(conn, thread_id, booking)
+    except Exception:
+        logger.exception("[db] insert_booking falló")
+        return
+
+    notify_persisted_booking(thread_id, booking)
+
+    # Fix E: si quedó alguna cita previa confirmada del mismo thread,
+    # anularla (vía heredada).
+    cancelar_bookings_duplicados(thread_id, booking.get("evento_id", ""))

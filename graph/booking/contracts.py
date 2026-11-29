@@ -2,6 +2,10 @@
 
 Wizard de 3 pasos: captura_nombre → captura_email → captura_modalidad → propuesta.
 El LLM PROPONE (BookingDecision), los validadores DISPONEN.
+
+v1.1 — Fix F (paso 2): descriptions restrictivas en nombre/email del
+       planner, para que el LLM no extraiga frases como "me interesa" o
+       "deudora de pensión" como nombre del cliente.
 """
 from typing import Literal
 
@@ -46,8 +50,22 @@ class BookingDecision(BaseModel):
         "consultar",
         "abortar",
     ]
-    nombre: str | None = None
-    email: str | None = None
+    nombre: str | None = Field(
+        default=None,
+        description=(
+            "Nombre de pila y apellido tal como lo declara el cliente. "
+            "Jamás una frase que no sea un nombre propio (ej. 'me interesa', "
+            "'deudora de pensión', 'quiero agendar'). Si el mensaje no "
+            "contiene un nombre explícito, None."
+        ),
+    )
+    email: str | None = Field(
+        default=None,
+        description=(
+            "Correo en formato user@dominio.cl. Si viene dictado "
+            "('juan arroba gmail punto com'), conviértelo. None si no hay."
+        ),
+    )
     modalidad: ModalidadLabel | None = None
     franja: FranjaLabel | None = None
     dias_offset: int | None = Field(

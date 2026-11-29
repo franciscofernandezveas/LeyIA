@@ -194,6 +194,12 @@ def _a_evento(event: dict) -> EventoAsesoria:
     ini = _iso(event["start"]["dateTime"]).astimezone(TZ)
     fin = _iso(event["end"]["dateTime"]).astimezone(TZ)
     meet = _meet_link(event)
+
+    conference = event.get("conferenceData") or {}
+    online = bool(
+        meet or conference.get("createRequest") or conference.get("conferenceSolution")
+    )
+
     return EventoAsesoria(
         evento_id=event["id"],
         html_link=event.get("htmlLink", ""),
@@ -201,7 +207,7 @@ def _a_evento(event: dict) -> EventoAsesoria:
         fecha=ini.strftime("%d/%m/%Y"),
         hora_inicio=ini.strftime("%H:%M"),
         hora_fin=fin.strftime("%H:%M"),
-        modalidad_label=("💻 Online (Google Meet)" if meet
+        modalidad_label=("💻 Online (Google Meet)" if online
                          else "📍 Presencial (oficina)"),
     )
 
@@ -266,8 +272,12 @@ def proximos_slots(desde_dias: int = 0, hasta_dias: int = 7,
     return slots
 
 
-def crear_evento_asesoria(lead: LeadCalendar,
-                          inicio: datetime) -> EventoAsesoria | None:
+def crear_evento_asesoria(
+    lead: LeadCalendar,
+    inicio: datetime,
+    *,
+    evento_id: str | None = None,
+) -> EventoAsesoria | None:
     """Crea el evento e invita al cliente por correo (sendUpdates='all').
     Si `inicio` viene naive se asume hora local del estudio (TZ)."""
     if inicio.tzinfo is None:
@@ -285,6 +295,8 @@ def crear_evento_asesoria(lead: LeadCalendar,
             {"method": "popup", "minutes": 60}]},
         "colorId": "5",
     }
+    if evento_id is not None:
+        body["id"] = evento_id
     if lead.modalidad == "online":
         body["conferenceData"] = {"createRequest": {
             "requestId": uuid4().hex,
@@ -305,6 +317,31 @@ def crear_evento_asesoria(lead: LeadCalendar,
     return _a_evento(event)
 
 
+def consultar_evento_asesoria(
+    evento_id: str,
+    *,
+    permitir_ausente: bool,
+) -> tuple[EventoAsesoria, datetime] | None:
+    """Lee el evento y su inicio real para recuperar escrituras ambiguas."""
+    from googleapiclient.errors import HttpError
+
+    try:
+        event = (
+            _api_resource().events()
+            .get(calendarId=CALENDAR_ID, eventId=evento_id)
+            .execute()
+        )
+    except HttpError as err:
+        if permitir_ausente and err.resp.status == 404:
+            return None
+        raise
+
+    if event.get("status") == "cancelled":
+        raise RuntimeError(f"El evento {evento_id} está cancelado en Calendar")
+
+    return _a_evento(event), _iso(event["start"]["dateTime"])
+
+
 def reagendar_evento(evento_id: str,
                      nuevo_inicio: datetime) -> EventoAsesoria | None:
     if nuevo_inicio.tzinfo is None:
@@ -315,7 +352,7 @@ def reagendar_evento(evento_id: str,
     try:
         event = (_api_resource().events()
                  .patch(calendarId=CALENDAR_ID, eventId=evento_id,
-                        body=body, sendUpdates="all")
+                        body=body, conferenceDataVersion=1, sendUpdates="all")
                  .execute())
     except Exception as e:
         logger.exception("reagendar %s falló: %s", evento_id, e)

@@ -1,5 +1,42 @@
 """graph/booking/nodes.py — Acciones del sub-agente BOOKING.
 
+v8.13 — Procedencia de identidad (coherente con graph/nodes.py v23):
+  El skip del paso de nombre ya NO se decide por la mera presencia de
+  lead_nombre: un nombre contaminado heredado ("Deudor De Pension") hacía
+  que el wizard se saltara la pregunta y saludara con la descripción del
+  caso. Ahora:
+  - El skip solo procede si el nombre viene de la ficha de intake (ya
+    validada por _v_nombre) o es _contacto_confiable() del padre
+    (origen wizard_directo / mi_nombre_es / confirmado).
+  - _v_nombre suma la capa compartida _candidato_es_nombre (filtro por
+    TOKENS completos del padre: "Rosa Mamani" pasa, "Deudora De Pension"
+    rechaza). Se mantiene _KW_NO_NOMBRE como estaba: matching por
+    substring rechazaría apellidos reales (p.ej. "mama" ⊂ "Mamani").
+  - procesar_captura marca contacto["nombre_origen"]="wizard_directo":
+    la procedencia atraviesa sesiones y un nombre capturado por el wizard
+    autoriza el skip en conversaciones futuras.
+  - El import del padre es defensivo: si apareciera un ciclo de imports,
+    se degrada a la política conservadora (nunca omitir la pregunta) en
+    vez de romper el boot del grafo.
+
+v8.12 — Fix F (paso 1): validadores semánticos de nombre/email:
+  - _v_nombre rechaza frases que no son nombres propios ("Me Interesa",
+    "Deudora De Pensión De") antes de la capa sintáctica.
+  - _v_email sugiere el dominio probable ante typos (gmil.com → gmail.com)
+    y exige confirmación en lugar de autocorregir.
+
+v8.11 — Fix E: cancelación de citas + limpieza de duplicados heredados:
+  - Nuevo nodo `cancelar_cita` expone `cancel_booking()` al grafo.
+  - `confirmar_y_crear` limpia bookings duplicados heredados tras confirmar.
+  - Si la cancelación deja al cliente sin citas, la conversación vuelve a
+    status='open' (Opción 1 recomendada).
+
+v8.10 — Fix compensación transaccional:
+  - confirmar_y_crear cancela eventos de Calendar creados desde cero si
+    persist_booking falla dentro de booking_confirmation.
+  - No se compensan reagendamientos, porque ahí ya existía una reserva válida
+    del cliente.
+
 v8.9 — Fix notificaciones internas sin teléfono:
   - confirmar_y_crear incluye `cliente_telefono` en el payload del booking.
     Antes la clave no existía → `_send_booking_email()` recibía None y la
@@ -25,32 +62,63 @@ v8.1 — Limpieza: se elimina `_slot_desde_raw`.
 v8 — Interactivos reales en WhatsApp.
 """
 
+import difflib
 import logging
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
+from hashlib import sha256
 
 from langchain_core.messages import AIMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langgraph.errors import GraphInterrupt
 
 from core.contracts import AgentState, EMAIL_RE, HitlPayload, TipoHITL
 from core.db_client import (
-    insert_booking, insert_escalation, upsert_conversation, upsert_lead,
+    _get_engine,
+    booking_confirmation,
+    cancel_booking,
+    cancelar_bookings_duplicados,
+    get_booking_for_confirmation,
+    get_last_booking_id,
+    insert_escalation,
+    mark_booking_conversion,
+    notify_persisted_booking,
+    persist_booking,
+    upsert_lead,
 )
-
+from core.threads import normalize_thread_id
 from core.llm import LLM
 from graph.utils import (
     RESET_BOOKING,
     _cfg, _guardar_ai, _parse_dt, _primer_nombre, _recent_messages, _telefono_cliente,
 )
 from tools.google_calendar import (
-    DIRECCION_OFICINA, LeadCalendar, TZ as GCAL_TZ,
-    crear_evento_asesoria, horarios_disponibles,
+    DIRECCION_OFICINA,
+    EventoAsesoria,
+    LeadCalendar,
+    TZ as GCAL_TZ,
+    cancelar_evento,
+    consultar_evento_asesoria,
+    crear_evento_asesoria,
+    horarios_disponibles,
+    reagendar_evento,
 )
 
 from .contracts import (
     AGENDA_DIAS_POR_TANDA, AGENDA_HORAS_POR_DIA, AGENDA_SLOTS_VENTANA_DIAS,
     AGENDA_VENTANA_MAX_DIAS, FRANJA_HORAS, REQUIERE_APROBACION_AGENDAMIENTO,
 )
+
+# v8.13 — capa de identidad compartida con el padre (graph/nodes.py v23).
+# Import defensivo: si alguna vez aparece un ciclo de imports, se degrada
+# a None y booking actúa con la política conservadora (nunca omitir la
+# pregunta del nombre; validación solo con las capas de v8.12).
+try:
+    from graph.nodes import _candidato_es_nombre, _contacto_confiable
+except ImportError:  # pragma: no cover — protección de boot
+    _candidato_es_nombre = None
+    _contacto_confiable = None
+
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +133,39 @@ _BOTONES_MODALIDAD = {"kind": "buttons",
 
 # Etiquetas humanas para el ack de precarga.
 _PRECARGA_LABELS = {"lead_nombre": "su nombre", "lead_email": "su correo"}
+
+
+# ---------------------------------------------------------------------------
+# Utilidades de normalización
+# ---------------------------------------------------------------------------
+def _norm(s: str) -> str:
+    s = (s or "").strip()
+    return "".join(c for c in unicodedata.normalize("NFD", s.lower())
+                   if unicodedata.category(c) != "Mn")
+
+
+# Frases que jamás son un nombre propio (normalizadas con _norm).
+_FRASES_NO_NOMBRE = frozenset(
+    _norm(x) for x in (
+        "me interesa", "si", "sí", "ok", "dale", "ya", "bueno", "listo",
+        "perfecto", "gracias", "buenas tardes", "hola", "no gracias",
+    )
+)
+
+# Keywords que delatan que el cliente describió su caso en vez de su nombre
+# (todas en forma normalizada, sin tildes). Se mantiene matching por
+# substring tal como v8.12: agregar aquí palabras de un token ("mama",
+# "papa") rechazaría apellidos reales que las contienen ("Rosa Mamani");
+# ese nivel de precisión lo aporta _candidato_es_nombre (tokens completos).
+_KW_NO_NOMBRE = (
+    "pension", "deudor", "deudora", "demanda", "consulta",
+    "abogad", "embargo", "apremio", "divorcio", "causa",
+    "necesito", "quiero", "ayuda", "hijo", "hija", "alimento",
+)
+
+# Dominios frecuentes para detectar typos de correo (gmail.com ≠ gmil.com).
+_DOMINIOS_COMUNES = ("gmail.com", "hotmail.com", "outlook.com",
+                     "yahoo.com", "icloud.com", "mail.udp.cl")
 
 
 # ---------------------------------------------------------------------------
@@ -122,7 +223,7 @@ def _aviso_privacidad(state: AgentState) -> str | None:
     """Devuelve el texto del aviso SOLO si corresponde emitirlo ahora:
     - el cliente NO dio consentimiento explícito en la ficha de intake
       (presencia de intake_respuestas ≠ autorización — Ley 21.719), y
-    - el flag persistido booking_privacidad_dicha aún no está levantado.
+      - el flag persistido booking_privacidad_dicha aún no está levantado.
 
     v8.7 — FIX #8 (auditoría): antes bastaba con que intake_respuestas
     existiera (`bool(state.get("intake_respuestas"))`) para omitir el aviso.
@@ -140,18 +241,34 @@ def _aviso_privacidad(state: AgentState) -> str | None:
     return _cfg()["atencion"]["agenda_inicio_aviso"]
 
 
-
 # ---------------------------------------------------------------------------
-# Validadores deterministas de captura
+# Validadores de captura (Fix F: capa semántica + capa sintáctica)
 # ---------------------------------------------------------------------------
-def _norm(s: str) -> str:
-    s = (s or "").strip()
-    return "".join(c for c in unicodedata.normalize("NFD", s.lower())
-                   if unicodedata.category(c) != "Mn")
-
-
 def _v_nombre(s: str) -> tuple[str | None, str | None]:
+    """Valida que el texto sea un nombre propio, no una frase ni la
+    descripción del caso. La capa semántica corre ANTES de la sintáctica.
+
+    v8.13: si la capa compartida del padre está disponible, se aplica como
+    tercer filtro (tokens completos), unificando el criterio de identidad
+    con el del grafo padre.
+    """
     s = (s or "").strip()
+    n = _norm(s)
+
+    # Capa semántica 1: rechazar intenciones / descripciones de caso
+    if n in _FRASES_NO_NOMBRE:
+        return None, ("parece una respuesta, no un nombre; "
+                      "indique su nombre y apellido")
+    if any(k in n for k in _KW_NO_NOMBRE):
+        return None, ("eso parece describir su caso y no su nombre; "
+                      "¿me indica solo su nombre y apellido?")
+
+    # Capa semántica 2 (v8.13): filtro compartido por tokens completos
+    if _candidato_es_nombre is not None and not _candidato_es_nombre(s):
+        return None, ("eso parece describir su caso o su situación y no su "
+                      "nombre; ¿me indica solo su nombre y apellido?")
+
+    # Capa sintáctica: reglas ya existentes
     palabras = [p for p in s.split() if p]
     if len(palabras) < 2 or any(len(p) < 2 for p in palabras):
         return None, "indique su nombre y apellido (al menos dos palabras)"
@@ -161,9 +278,18 @@ def _v_nombre(s: str) -> tuple[str | None, str | None]:
 
 
 def _v_email(s: str) -> tuple[str | None, str | None]:
+    """Valida formato y detecta typos de dominio. Ante un typo, exige
+    confirmación (no autocorrige — podría ser un dominio real raro).
+    """
     e = (s or "").strip().lower().replace(" ", "")
     if not EMAIL_RE.fullmatch(e):
         return None, "el formato del correo no es válido (ejemplo: nombre@correo.cl)"
+
+    dominio = e.split("@", 1)[1]
+    sug = difflib.get_close_matches(dominio, _DOMINIOS_COMUNES, n=1, cutoff=0.84)
+    if sug and sug[0] != dominio:
+        return None, (f"¿quiso decir {e.split('@', 1)[0]}@{sug[0]}? "
+                      "Confirme su correo, por favor")
     return e, None
 
 
@@ -191,6 +317,20 @@ def _precargar_desde_intake(state: AgentState) -> dict:
         if val:
             out["lead_email"] = val
     return out
+
+
+# ---------------------------------------------------------------------------
+# v8.13 — regla de skip por procedencia
+# ---------------------------------------------------------------------------
+def _nombre_autoriza_skip(state: AgentState) -> bool:
+    """v8.13: skip del paso de nombre SOLO con identidad confiable
+    (_contacto_confiable del padre). Fallback conservador: si el import del
+    padre no está disponible, jamás omitir la pregunta."""
+    if _contacto_confiable is None:
+        return False
+    nombre = _contacto_confiable(state)
+    return nombre is not None and nombre == (
+        state.get("lead_nombre") or (state.get("contacto") or {}).get("nombre"))
 
 
 # ---------------------------------------------------------------------------
@@ -345,14 +485,28 @@ def proponer_slots(state: AgentState) -> AgentState:
 def pedir_nombre(state: AgentState, _pre: dict | None = None) -> AgentState:
     """Paso 1 del wizard y ÚNICO punto de emisión del aviso de privacidad.
 
-    El flag booking_privacidad_dicha es un canal de AgentState (v6.4)
-    persistido por el checkpointer → el aviso sale a lo más una vez por hilo.
-    Regla de escritura: se levanta SOLO cuando se emite; aquí jamás se limpia,
-    y los resets del padre (abort/TTL) tampoco lo incluyen (política lead_*).
+    v8.13: el skip ya no depende de la mera presencia de lead_nombre.
+    Solo se omite la pregunta si:
+      a) el nombre vino validado de la ficha de intake (precarga con
+         _v_nombre, origen registrado como "intake_ficha"), o
+      b) lead_nombre existente es de origen confiable
+         (_contacto_confiable: wizard_directo / mi_nombre_es / confirmado).
+    Un nombre heredado sin procedencia (legacy) o semánticamente inválido
+    NO autoriza skip: se repregunta. Precisión > cobertura.
     """
     pre = {**(_pre or {}), **_precargar_desde_intake(state)}
 
-    if pre.get("lead_nombre") or state.get("lead_nombre"):
+    skip_intake = bool(pre.get("lead_nombre"))
+    skip_confiable = (not skip_intake and bool(state.get("lead_nombre"))
+                      and _nombre_autoriza_skip(state))
+
+    if skip_intake or skip_confiable:
+        if skip_intake and not (state.get("contacto") or {}).get("nombre_origen"):
+            # v8.13: registrar la procedencia la primera vez que la ficha
+            # de intake alimenta el wizard
+            pre["contacto"] = {**(state.get("contacto") or {}),
+                               "nombre": pre["lead_nombre"],
+                               "nombre_origen": "intake_ficha"}
         return {**pre, **pedir_email({**state, **pre}, _pre=pre)}
 
     atn = _cfg()["atencion"]
@@ -370,20 +524,12 @@ def pedir_nombre(state: AgentState, _pre: dict | None = None) -> AgentState:
            "messages": [AIMessage(content=response)],
            "asistente_presentado": True}
     if aviso:
-        # One-shot: se escribe únicamente al emitir. Si aviso es None porque
-        # el flag ya estaba levantado, NO se devuelve la clave → se conserva.
         out["booking_privacidad_dicha"] = True
     return out
 
 
 def pedir_email(state: AgentState, _pre: dict | None = None) -> AgentState:
-    """Paso 2 del wizard. Emite SOLO agenda_pedir_email (v8.3).
-
-    El aviso de privacidad es responsabilidad exclusiva de pedir_nombre:
-    este nodo ya no lo evalúa, no lo concatena y NO devuelve la clave
-    booking_privacidad_dicha (antes la pisaba con bool(aviso), lo que
-    re-armaba el aviso en el paso siguiente).
-    """
+    """Paso 2 del wizard. Emite SOLO agenda_pedir_email (v8.3)."""
     pre = {**(_pre or {}), **_precargar_desde_intake(state)}
 
     if pre.get("lead_email") or state.get("lead_email"):
@@ -402,12 +548,7 @@ def pedir_email(state: AgentState, _pre: dict | None = None) -> AgentState:
 
 
 def pedir_modalidad(state: AgentState, _pre: dict | None = None) -> AgentState:
-    """Paso 3 del wizard. Emite SOLO agenda_pedir_modalidad, más el ack de
-    precarga de intake si corresponde, y los botones nativos.
-
-    NUNCA reinyecta el aviso de privacidad ni toca booking_privacidad_dicha
-    (v8.3): esa emisión es one-shot y pertenece a pedir_nombre.
-    """
+    """Paso 3 del wizard. Emite SOLO agenda_pedir_modalidad."""
     atn = _cfg()["atencion"]
     pre = _pre or {}
 
@@ -438,15 +579,6 @@ def procesar_captura(state: AgentState) -> AgentState:
 
     init = {}
     if not state.get("agenda_started_en"):
-        # v8.7 — FIX #8 (auditoría): el flag booking_privacidad_dicha se
-        # levanta SOLO si el cliente dio consentimiento explícito en la
-        # ficha. Antes bastaba con que intake_respuestas existiera —
-        # vulneraba Ley 21.719 cuando el cliente había negado la
-        # autorización pero iniciar_ficha ya había pre-cargado 'telefono'.
-        #
-        # Variable LOCAL (no canal del estado): consent_dado NO existe en
-        # AgentState, escribirlo como clave del dict lanzaría
-        # InvalidUpdateError (mismo patrón que el fix #1 de session_id).
         consent_dado = ((state.get("intake_respuestas") or {})
                         .get("consentimiento_datos") is True)
 
@@ -457,11 +589,8 @@ def procesar_captura(state: AgentState) -> AgentState:
                 "booking_match": None,
                 "booking_match_candidatos": [],
                 "slots_propuestos": [],
-                # v8.3 (conservado): preservar un True ya persistido.
-                # v8.7: el origen del True es ahora el consent EXPLÍCITO.
                 "booking_privacidad_dicha": bool(state.get("booking_privacidad_dicha"))
                                             or consent_dado}
-
 
     updates = {**init}
 
@@ -477,7 +606,12 @@ def procesar_captura(state: AgentState) -> AgentState:
                     "messages": [AIMessage(content=response)],
                     "asistente_presentado": True}
         res = pedir_email({**state, **updates, "lead_nombre": val})
-        return {**updates, "lead_nombre": val, **res}
+        return {**updates, "lead_nombre": val, **res,
+                # v8.13: nombre capturado directamente por el wizard →
+                # máxima confianza; autoriza skip en sesiones futuras.
+                "contacto": {**(state.get("contacto") or {}),
+                             "nombre": val,
+                             "nombre_origen": "wizard_directo"}}
 
     if stage == "captura_email":
         email = decision.get("email") or raw
@@ -510,13 +644,6 @@ def procesar_captura(state: AgentState) -> AgentState:
                              "booking_decision": {"accion": "entregar_datos"}}
         disponibilidad = consultar_disponibilidad(estado_intermedio)
 
-        # v8.6 — Fix #5 (auditoría): replicar el manejo de "ventana_agotada"
-        # que ya hace despues_de_consultar en el camino normal del planner.
-        # Sin este branch, proponer_slots recibía slots=[] y emitía el
-        # template de propuesta SIN opciones (texto colgado) tras capturar
-        # modalidad. ofrecer_ejecutiva ofrece el contacto humano y aplica
-        # RESET_BOOKING (limpieza de stage/signal) — el próximo turno sale
-        # del sub-flujo sin arrastre.
         if disponibilidad.get("booking_signal") == "ventana_agotada":
             oferta = ofrecer_ejecutiva({**estado_intermedio, **disponibilidad})
             return {**updates, **disponibilidad, **oferta}
@@ -524,9 +651,7 @@ def procesar_captura(state: AgentState) -> AgentState:
         pack = proponer_slots({**estado_intermedio, **disponibilidad})
         return {**updates, **disponibilidad, **pack}
 
-    # Fallback defensivo
     return pedir_nombre({**state, **updates})
-
 
 
 def reintentar_eleccion(state: AgentState) -> AgentState:
@@ -537,7 +662,6 @@ def reintentar_eleccion(state: AgentState) -> AgentState:
     if interactive is None:
         response = atn["agenda_reintento_slots"].format(opciones=_opciones(slots))
     else:
-        # v8.5: los horarios ya están en los botones/lista; no duplicar.
         response = atn["agenda_reintento_slots"].format(opciones="").rstrip()
 
     _guardar_ai(state, response)
@@ -560,7 +684,6 @@ def aclarar_eleccion(state: AgentState) -> AgentState:
         response = atn["agenda_eleccion_ambigua"].format(
             opciones=_opciones_indexadas(slots, idxs))
     else:
-        # v8.5: los candidatos ya están en el interactive; no duplicar.
         response = atn["agenda_eleccion_ambigua"].format(opciones="").rstrip()
 
     _guardar_ai(state, response)
@@ -598,6 +721,81 @@ def responder_lateral(state: AgentState) -> AgentState:
 
 
 # ---------------------------------------------------------------------------
+# Cancelación de cita (Fix E)
+# ---------------------------------------------------------------------------
+def cancelar_cita(state: AgentState) -> AgentState:
+    """Atiende la intención del cliente de cancelar su cita.
+
+    Espera en state['booking_decision']['evento_id'] el evento a cancelar.
+    Si no viene, intenta cancelar la cita vigente más próxima del thread.
+    """
+    atn = _cfg()["atencion"]
+    tid = state.get("thread_id", "")
+    decision = state.get("booking_decision") or {}
+    evento_id = decision.get("evento_id") or (state.get("booking") or {}).get("evento_id")
+
+    if not evento_id:
+        # Buscar la cita vigente más próxima en la base de datos
+        try:
+            from sqlalchemy import text
+            with _get_engine().connect() as conn:
+                row = conn.execute(
+                    text("""
+                        SELECT evento_id FROM bookings
+                        WHERE thread_id = :tid
+                          AND status = 'confirmed'
+                          AND inicio_cita > now()
+                        ORDER BY inicio_cita
+                        LIMIT 1
+                    """),
+                    {"tid": normalize_thread_id(tid)},
+                ).fetchone()
+                conn.commit()
+            if row:
+                evento_id = row[0]
+            else:
+                response = "No encontré una cita vigente para cancelar."
+                _guardar_ai(state, response)
+                return {
+                    "response": response,
+                    "response_bubbles": [response],
+                    "response_interactive": None,
+                    "messages": [AIMessage(content=response)],
+                    "asistente_presentado": True,
+                    **RESET_BOOKING,
+                }
+        except Exception:
+            logger.exception("[booking] cancelar_cita: fallo al buscar cita vigente")
+            response = "No pude consultar su cita en este momento. Intente más tarde."
+            _guardar_ai(state, response)
+            return {
+                "response": response,
+                "response_bubbles": [response],
+                "response_interactive": None,
+                "messages": [AIMessage(content=response)],
+                "asistente_presentado": True,
+                **RESET_BOOKING,
+            }
+
+    ok = cancel_booking(tid, evento_id)
+    if ok:
+        response = atn.get("agenda_cancelada", "Su cita ha sido cancelada. Si desea, puedo agendar una nueva.")
+    else:
+        response = ("No pudo cancelarse la cita en este momento. "
+                    "Si lo prefiere, una ejecutiva puede ayudarle.")
+
+    _guardar_ai(state, response)
+    return {
+        "response": response,
+        "response_bubbles": [response],
+        "response_interactive": None,
+        "messages": [AIMessage(content=response)],
+        "asistente_presentado": True,
+        **RESET_BOOKING,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Confirmación y creación
 # ---------------------------------------------------------------------------
 def confirmar_y_crear(state: AgentState) -> AgentState:
@@ -614,94 +812,193 @@ def confirmar_y_crear(state: AgentState) -> AgentState:
     if not slots or state.get("booking_match") is None:
         response = atn["agenda_reintento_slots"].format(opciones="(sin horarios)")
         _guardar_ai(state, response)
-        return {"response": response,
-                "response_bubbles": [response],
-                "response_interactive": None,
-                "booking_stage": "propuesta",
-                "messages": [AIMessage(content=response)],
-                "asistente_presentado": True}
+        return {
+            "response": response,
+            "response_bubbles": [response],
+            "response_interactive": None,
+            "booking_stage": "propuesta",
+            "messages": [AIMessage(content=response)],
+            "asistente_presentado": True,
+        }
 
     elegido = slots[state["booking_match"]]
     hoy = datetime.now(GCAL_TZ).date()
     tid = state.get("thread_id", "")
+    telefono = _telefono_cliente(state)
 
-    if elegido not in horarios_disponibles(elegido.date()):
-        logger.warning("[booking] slot %s se ocupó post-propuesta → replan", elegido)
-        return {"booking_signal": "slot_stale",
-                "booking_match": None,
-                "booking_franja": "manana" if elegido.hour < 13 else "tarde",
-                "agenda_ventana_desde": max(0, (elegido.date() - hoy).days),
-                "agenda_dia_sin_cupos": None}
+    # ---- control de compensación: solo creaciones nuevas ----
+    evento_creado_ahora = None
+    evento = None
+    decision = None
 
-    if REQUIERE_APROBACION_AGENDAMIENTO:
-        from langgraph.types import interrupt
-        decision = interrupt(HitlPayload(
-            tipo=TipoHITL.APROBACION_AGENDAMIENTO.value,
+    try:
+        with booking_confirmation(tid) as conn:
+            vigente = get_booking_for_confirmation(conn, tid, elegido)
+            misma_hora = vigente is not None and vigente["inicio_cita"] == elegido
+
+            if misma_hora:
+                local = elegido.astimezone(GCAL_TZ)
+                hora_fin = vigente["hora_fin"]
+                evento = EventoAsesoria(
+                    evento_id=vigente["evento_id"],
+                    html_link=vigente["html_link"] or "",
+                    meet_link=vigente["meet_link"],
+                    fecha=local.strftime("%d/%m/%Y"),
+                    hora_inicio=local.strftime("%H:%M"),
+                    hora_fin=hora_fin.strftime("%H:%M") if isinstance(hora_fin, time) else str(hora_fin),
+                    modalidad_label=vigente["modalidad"] or "",
+                )
+            else:
+                if vigente:
+                    evento_id = vigente["evento_id"]
+                else:
+                    ultimo_booking = get_last_booking_id(conn, tid) or "primera"
+                    thread_id = normalize_thread_id(tid)
+                    evento_id = sha256(
+                        f"asesoria:{thread_id}:{ultimo_booking}".encode()
+                    ).hexdigest()
+
+                actual = consultar_evento_asesoria(
+                    evento_id, permitir_ausente=vigente is None,
+                )
+                if actual and actual[1] == elegido:
+                    evento = actual[0]
+                else:
+                    if elegido not in horarios_disponibles(elegido.date()):
+                        logger.warning("[booking] slot %s se ocupó post-propuesta", elegido)
+                        return {
+                            "booking_signal": "slot_stale",
+                            "booking_match": None,
+                            "booking_franja": "manana" if elegido.hour < 13 else "tarde",
+                            "agenda_ventana_desde": max(0, (elegido.date() - hoy).days),
+                            "agenda_dia_sin_cupos": None,
+                        }
+
+                    if REQUIERE_APROBACION_AGENDAMIENTO:
+                        from langgraph.types import interrupt
+
+                        decision = interrupt(HitlPayload(
+                            tipo=TipoHITL.APROBACION_AGENDAMIENTO.value,
+                            thread_id=tid,
+                            query=state["query"],
+                            detalle=f"El cliente eligió {_slot_display(elegido)}. ¿Aprobar la confirmación?",
+                            lead={
+                                "nombre": state["lead_nombre"],
+                                "email": state["lead_email"],
+                                "modalidad": state.get("lead_modalidad"),
+                            },
+                            categoria=state.get("category", "otro"),
+                            urgencia=state.get("urgency", "media"),
+                        ))
+
+                    if decision is None or decision.get("aprobado"):
+                        if actual:
+                            evento = reagendar_evento(evento_id, elegido)
+                        else:
+                            evento = crear_evento_asesoria(
+                                LeadCalendar(
+                                    nombre=state["lead_nombre"],
+                                    email=state["lead_email"],
+                                    telefono=telefono,
+                                    modalidad=state["lead_modalidad"],
+                                    categoria=state.get("category"),
+                                    motivo=state.get("clf_reason"),
+                                ),
+                                inicio=elegido,
+                                evento_id=evento_id,
+                            )
+                            # Marcar solo creaciones nuevas (no reagendados).
+                            if evento is not None:
+                                evento_creado_ahora = evento
+
+                        if evento is None:
+                            actual = consultar_evento_asesoria(
+                                evento_id, permitir_ausente=vigente is None,
+                            )
+                            if actual and actual[1] == elegido:
+                                evento = actual[0]
+
+            if evento is not None:
+                payload = {
+                    **evento.model_dump(),
+                    "cliente_nombre": state["lead_nombre"],
+                    "cliente_email": state["lead_email"],
+                    "cliente_telefono": telefono,
+                    "inicio_cita": elegido.isoformat(),
+                }
+                if not misma_hora:
+                    persist_booking(conn, tid, payload)
+                mark_booking_conversion(conn, evento.evento_id)
+    except GraphInterrupt:
+        raise
+    except Exception:
+        logger.exception("[booking] no se pudo confirmar la cita")
+        if evento_creado_ahora is not None:
+            try:
+                cancelar_evento(evento_creado_ahora.evento_id)
+                logger.warning(
+                    "[booking] evento huérfano %s cancelado por fallo de persistencia",
+                    evento_creado_ahora.evento_id,
+                )
+            except Exception:
+                logger.exception(
+                    "[booking] no se pudo cancelar el huérfano %s",
+                    evento_creado_ahora.evento_id,
+                )
+        evento = None
+
+    # ---- Fix E: limpiar citas duplicadas heredadas (vía alterna) ----
+    if evento is not None:
+        cancelar_bookings_duplicados(tid, evento.evento_id)
+
+    if decision is not None and not decision.get("aprobado"):
+        response = (
+            "Gracias por su interés. Una ejecutiva se contactará para "
+            "coordinar la cita. " + (decision.get("nota", ""))
+        ).strip()
+        _guardar_ai(state, response)
+
+        upsert_lead(
             thread_id=tid,
-            query=state["query"],
-            detalle=f"El cliente eligió {_slot_display(elegido)}. ¿Aprobar creación?",
-            lead={"nombre": state["lead_nombre"], "email": state["lead_email"],
-                  "modalidad": state.get("lead_modalidad")},
-            categoria=state.get("category", "otro"),
-            urgencia=state.get("urgency", "media"),
-        ))
-        if not decision.get("aprobado"):
-            response = ("Gracias por su interés. Una ejecutiva se contactará para "
-                        "coordinar la cita. " + (decision.get("nota", ""))).strip()
-            _guardar_ai(state, response)
+            intake_respuestas={
+                "nombre": state["lead_nombre"],
+                "email": state["lead_email"],
+                "telefono": telefono,
+            },
+            completed=False,
+            notificar_crm=False,
+        )
 
-            telefono = _telefono_cliente(state)
+        nota_revisor = (decision.get("nota") or "").strip()
+        insert_escalation(
+            thread_id=tid,
+            summary=(
+                f"El cliente eligió una asesoría para {_slot_display(elegido)} "
+                f"({state.get('lead_modalidad', 'online')}), pero la confirmación "
+                f"del evento fue rechazada en aprobación humana. "
+                f"El cliente espera que una ejecutiva lo contacte. "
+                f"Email: {state['lead_email']}. "
+                f"Teléfono: {telefono or 'no disponible'}. "
+                + (f"Nota del revisor: {nota_revisor}" if nota_revisor else "")
+            ).strip(),
+            motivo="aprobacion_agendamiento_rechazada",
+            notificar=True,
+        )
 
-            # Persistir lead mínimo para que la ejecutiva tenga datos de contacto
-            upsert_lead(
-                thread_id=tid,
-                intake_respuestas={
-                    "nombre": state["lead_nombre"],
-                    "email": state["lead_email"],
-                    "telefono": telefono,
-                },
-                completed=False,        # no es una ficha completa
-                notificar_crm=False,      # evita doble WA; handoff notifica aquí
-            )
+        return {
+            "response": response,
+            "response_bubbles": [response],
+            "response_interactive": None,
+            "messages": [AIMessage(content=response)],
+            "asistente_presentado": True,
+            **RESET_BOOKING,
+        }
 
-            # Avisar al equipo legal: este lead necesita contacto manual
-            nota_revisor = (decision.get("nota") or "").strip()
-            insert_escalation(
-                thread_id=tid,
-                summary=(
-                    f"El cliente eligió una asesoría para {_slot_display(elegido)} "
-                    f"({state.get('lead_modalidad', 'online')}), pero la creación "
-                    f"del evento fue rechazada en aprobación humana. "
-                    f"El cliente espera que una ejecutiva lo contacte. "
-                    f"Email: {state['lead_email']}. "
-                    f"Teléfono: {telefono or 'no disponible'}. "
-                    + (f"Nota del revisor: {nota_revisor}" if nota_revisor else "")
-                ).strip(),
-                motivo="aprobacion_agendamiento_rechazada",
-                notificar=True,
-            )
-
-            return {
-                "response": response,
-                "response_bubbles": [response],
-                "response_interactive": None,
-                "messages": [AIMessage(content=response)],
-                "asistente_presentado": True,
-                **RESET_BOOKING,
-            }
-
-    evento = crear_evento_asesoria(
-        LeadCalendar(
-            nombre=state["lead_nombre"], email=state["lead_email"],
-            telefono=_telefono_cliente(state),
-            modalidad=state.get("lead_modalidad", "online"),
-            categoria=state.get("category"), motivo=state.get("clf_reason"),
-        ),
-        inicio=elegido,
-    )
     if evento is None:
-        response = ("Tuve un problema técnico confirmando la hora. Si lo prefiere, "
-                    "una ejecutiva la agenda manualmente contigo. ¿Le parece?")
+        response = (
+            "No pude verificar la cita en este momento. Si lo prefiere, "
+            "una ejecutiva puede revisar la confirmación."
+        )
         _guardar_ai(state, response)
         return {
             "response": response,
@@ -712,42 +1009,34 @@ def confirmar_y_crear(state: AgentState) -> AgentState:
             **RESET_BOOKING,
         }
 
-    if state.get("lead_modalidad") == "online" and evento.meet_link:
+    if evento.meet_link:
         modalidad_linea = f"Videollamada por Google Meet: {evento.meet_link}"
-    elif state.get("lead_modalidad") == "presencial":
+    elif "presencial" in evento.modalidad_label.casefold():
         modalidad_linea = f"Presencial en nuestra oficina: {DIRECCION_OFICINA}"
     else:
-        modalidad_linea = (f"Modalidad: {state.get('lead_modalidad')}. "
-                           f"Presencial en nuestra oficina: {DIRECCION_OFICINA}")
+        modalidad_linea = "El enlace de Google Meet estará en la invitación de Calendar."
 
     response = atn["agenda_confirmada"].format(
         nombre=_primer_nombre(state["lead_nombre"]),
-        fecha=evento.fecha, hora_inicio=evento.hora_inicio,
-        hora_fin=evento.hora_fin, modalidad_linea=modalidad_linea,
-        html_link=evento.html_link)
-
-    # v8.9: el payload ahora incluye cliente_telefono. Sin esta clave,
-    # _send_booking_email() recibía lead_telefono=None y la plantilla no
-    # renderizaba la fila Teléfono; notify_booking() tampoco lo mostraba
-    # en el WhatsApp interno. El número deriva del thread_id de WhatsApp
-    # (mismo origen ya usado en LeadCalendar y en el camino HITL rechazado).
-    payload = {
-        **evento.model_dump(),
-        "cliente_nombre": state["lead_nombre"],
-        "cliente_email": state["lead_email"],
-        "cliente_telefono": _telefono_cliente(state),
-        "inicio_cita": elegido.isoformat(),
-    }
+        fecha=evento.fecha,
+        hora_inicio=evento.hora_inicio,
+        hora_fin=evento.hora_fin,
+        modalidad_linea=modalidad_linea,
+        html_link=evento.html_link,
+    )
 
     upsert_lead(thread_id=tid, intake_respuestas={
         **(state.get("intake_respuestas") or {}),
         "nombre": state["lead_nombre"],
         "email": state["lead_email"],
-        "telefono": _telefono_cliente(state),
+        "telefono": telefono,
     })
 
-    insert_booking(thread_id=tid, booking=payload)
-    upsert_conversation(thread_id=tid, status="agendado")
+    # Notificación best-effort: nunca cancela la cita si Meta falla.
+    try:
+        notify_persisted_booking(tid, payload)
+    except Exception:
+        logger.exception("[booking] notificación de booking falló")
 
     try:
         from integrations.sheetdb import actualizar_booking

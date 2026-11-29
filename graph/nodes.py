@@ -1,5 +1,36 @@
 """graph/nodes.py — Nodos transversales del agente (Manzzo y Cía).
 
+v23 — CAPA SEMÁNTICA DE IDENTIDAD (falsos positivos chilenos de "soy"):
+  El español de Chile usa "soy" como verbo de estado/adjetivo ("soy deudor
+  de pensión", "soy papá", "soy independiente"), no solo como presentación.
+  La regex _NOMBRE_RE sola capturaba esas descripciones como nombre y el
+  dato se propagaba a lead_nombre → booking (skip del wizard) → leads →
+  escalaciones → email al estudio ("Hola Deudor De Pension").
+
+  - Extracción: _extraer_nombre = regex disparador + _segmentar_nombre
+    (corta el segmento nombre en el primer verbo/conector de relato,
+    tolerando partículas propias de apellidos: "de los Ángeles") +
+    validación por TOKENS completos (no substring: "María Paredes"
+    ya no se rechaza por contener la raíz "pareja").
+  - Procedencia: todo nombre capturado lleva origen ("mi_nombre_es" |
+    "me_llamo" | "soy" | "historial:*" | "legacy") en contacto.
+    _contacto_confiable() define qué orígenes permiten a booking saltar
+    el paso de captura: SOLO wizard/mi_nombre_es/confirmado.
+    Principio: precisión > cobertura. Nombre dudoso → se repregunta.
+  - Hidratación revalidada: _hidratar_contacto DESCARTA nombres legacy
+    contaminados (checkpoints/PostgreSQL) en vez de hidratarlos; quedan
+    trazados en contacto["_nombres_rechazados"] + log warning para la
+    limpieza de datos históricos.
+  - handoff_humano: el nombre del email al estudio pasa por
+    _nombre_presentable; si el crudo era sospechoso, el email lo reporta
+    para revisión humana en vez de usarlo como identidad.
+  - Sin tocar core/contracts.py: la metadata vive en el dict `contacto`
+    (clave libre) y en claves internas "_..." de intake_respuestas
+    (convención del intake: _publicas las excluye de upsert_lead).
+  - "Soy Juan" (1 solo token) NUNCA se captura por regex: la captura de
+    un token solo es válida como respuesta directa al wizard de booking
+    (la toma booking/_v_nombre, no este extractor).
+
 v22.4 — PLAN A: eliminación de la ruta de crisis + enlaces como botón CTA:
   - Ruta de crisis eliminada del grafo padre (coherente con prompts v4.5.0,
     que ya no contiene crisis_message ni contención):
@@ -111,12 +142,191 @@ _HUMANO_EXPLICITO_KW = (
 
 
 _EMAIL_BUSCA = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+# v23: la regex sigue siendo el DISPARADOR (dónde puede haber un nombre),
+# pero su captura ya no se usa directo: _segmentar_nombre la recorta y
+# _candidato_es_nombre la valida. El último grupo permite 1+ letras para
+# tolerar partículas cortas ("de", "la") dentro de apellidos.
 _NOMBRE_RE = re.compile(
     r"(?:soy|me llamo|mi nombre es)\s+"
     r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}"
-    r"(?:\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}){0,3})",
+    r"(?:\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{1,}){0,4})",
     re.IGNORECASE,
 )
+
+
+# ===========================================================================
+# v23 — CAPA SEMÁNTICA DE IDENTIDAD
+# ===========================================================================
+
+# Tokens completos (normalizados con _norm_simple) que JAMÁS forman parte
+# de un nombre propio en Chile. Comparación por TOKEN, nunca substring, para
+# no rechazar apellidos reales que contienen la raíz (Paredes ≠ pareja).
+_NO_NOMBRE_TOKENS = frozenset(_norm_simple(k) for k in (
+    # roles y vínculos
+    "deudor", "deudora", "papá", "papa", "mamá", "mama", "imputado",
+    "imputada", "víctima", "victima", "familiar", "demandado", "demandada",
+    "notificado", "notificada", "querellado", "querellada", "acusado",
+    "acusada", "denunciante",
+    # situación laboral / socioeconómica
+    "independiente", "dependiente", "cesante", "jubilado", "jubilada",
+    "pensionado", "pensionada", "empleado", "empleada", "desempleado",
+    "desempleada", "estudiante", "universitario", "universitaria",
+    "funcionario", "funcionaria", "público", "publica",
+    # estados / descripciones
+    "nuevo", "nueva", "menor", "mayor", "dueño", "dueña", "edad",
+    "quien", "debe", "debo",
+))
+
+# Frases multiword con límite de palabra (\b), no substring.
+_NO_NOMBRE_PHRASES_RE = re.compile(
+    r"\b(?:ex\s+pareja|ex\s+espos[oa]|ex\s+marido|ex\s+mujer|"
+    r"de\s+vi[ñn]a|de\s+santiago|de\s+concepci[óo]n|de\s+puerto\s+\w+|"
+    r"de\s+la\s+serena|de\s+temuco|de\s+rancagua|de\s+iquique|"
+    r"del\s+mar|en\s+esto|para\s+una|la\s+atenci[óo]n)\b",
+    re.IGNORECASE,
+)
+
+# Verbos/conectores que marcan el FIN del segmento "nombre propio" en
+# "Soy X <verbo> ...". Un nombre real jamás los contiene.
+# En graph/nodes.py, buscar _CORTE_RELATO y cambiar por:
+
+_CORTE_RELATO = frozenset(_norm_simple(w) for w in (
+    "tengo", "quiero", "necesito", "busco", "consulta", "consultas",
+    "porque", "cuando", "desde", "hace", "con", "también", "además",
+    "pero", "sobre", "más", "ya", "recién", "estoy", "para", "que",
+    "quien", "debe", "debo", "deben",
+))
+
+
+# Partículas válidas dentro de apellidos compuestos.
+_PARTICULAS_NOMBRE = frozenset({"de", "del", "da", "di", "van", "von",
+                                "la", "los"})
+
+# Orígenes de nombre que autorizan a booking a OMITIR la pregunta.
+# "soy" / "me_llamo" / "legacy" / "historial:soy" NO son confiables:
+# el riesgo de falso positivo supera al ahorro de una pregunta.
+_ORIGENES_CONFIABLES = frozenset({
+    "wizard_directo",          # respuesta directa al paso pedir_nombre
+    "mi_nombre_es",            # "mi nombre es X" ≈ presentación explícita
+    "historial:mi_nombre_es",
+})
+
+
+def _segmentar_nombre(candidato_raw: str) -> list[str]:
+    """v23: recorre los tokens post-trigger y se detiene en el primero que
+    no puede ser parte de un nombre propio.
+
+      'Francisco Fernández tengo una consulta' → ['Francisco', 'Fernández']
+      'María de los Ángeles Pérez'             → 5 tokens (incl. partículas)
+      'de Viña del Mar'                        → [] (partícula inicial)
+    """
+    tokens = candidato_raw.split()
+    nombre: list[str] = []
+    for i, tok in enumerate(tokens):
+        t = _norm_simple(tok)
+        if t in _CORTE_RELATO or t in _NO_NOMBRE_TOKENS:
+            break
+        if t in _PARTICULAS_NOMBRE:
+            # partícula solo vale si va "dentro" del nombre (no al inicio,
+            # no al final, no colgante)
+            if not nombre or i + 1 >= len(tokens):
+                break
+        nombre.append(tok)
+    # nunca terminar en partícula colgante ("Soy Carlos de")
+    while nombre and _norm_simple(nombre[-1]) in _PARTICULAS_NOMBRE:
+        nombre.pop()
+    return nombre
+
+
+def _candidato_es_nombre(candidato: str) -> bool:
+    """v23: validación semántica FINAL de un candidato a nombre.
+
+    Se usa tanto en extracción nueva como en revalidación de memoria larga
+    (legacy contaminado). Token-completo, nunca substring.
+    """
+    t = _norm_simple(str(candidato or ""))
+    if not t:
+        return False
+    if any(tok in _NO_NOMBRE_TOKENS for tok in t.split()):
+        return False
+    if _NO_NOMBRE_PHRASES_RE.search(t):
+        return False
+    if "," in str(candidato) or ";" in str(candidato):
+        return False
+    return True
+
+
+def _extraer_nombre(texto: str) -> str | None:
+    """v23: regex disparador + segmentación + validación semántica.
+
+    Devuelve el nombre real (capitalizado, partículas en minúscula) o None.
+    "Soy Juan" de un solo token devuelve None: la captura de un token solo
+    es válida como respuesta directa al wizard de booking (_v_nombre).
+    """
+    if not (m := _NOMBRE_RE.search(texto or "")):
+        return None
+    nombre = _segmentar_nombre(m.group(1))
+    if not (2 <= len(nombre) <= 5):
+        return None
+    unido = " ".join(nombre)
+    if not _candidato_es_nombre(unido):
+        return None
+    return " ".join(
+        p.capitalize() if _norm_simple(p) not in _PARTICULAS_NOMBRE
+        else p.lower()
+        for p in nombre
+    )
+
+
+def _origen_extraccion(texto: str) -> str:
+    """v23: qué trigger del regex coincidió — define la confianza del dato."""
+    t = _norm_simple(texto)
+    if "mi nombre es" in t:
+        return "mi_nombre_es"
+    if "me llamo" in t:
+        return "me_llamo"
+    return "soy"
+
+
+def _extraer_nombre_con_origen(texto: str) -> tuple[str, str] | None:
+    nombre = _extraer_nombre(texto)
+    if nombre is None:
+        return None
+    return nombre, _origen_extraccion(texto)
+
+
+def _contacto_confiable(state: AgentState) -> str | None:
+    """v23: nombre suficientemente validado como para OMITIR preguntas.
+    Lo consume booking/pedir_nombre para decidir skip del wizard.
+
+    Regla explícita (precisión > cobertura):
+      - nombre_confirmado=True          → confiable
+      - origen en _ORIGENES_CONFIABLES  → confiable
+      - origen ausente ("legacy")       → NO confiable: se repregunta
+    Todo candidato pasa además por _candidato_es_nombre.
+    """
+    contacto = state.get("contacto") or {}
+    nombre = contacto.get("nombre") or state.get("lead_nombre")
+    if not nombre or not _candidato_es_nombre(str(nombre)):
+        return None
+    if contacto.get("nombre_confirmado") is True:
+        return str(nombre)
+    if contacto.get("nombre_origen") in _ORIGENES_CONFIABLES:
+        return str(nombre)
+    return None
+
+
+def _nombre_presentable(state: AgentState, respuestas: dict) -> str | None:
+    """v23: nombre apto para el email al estudio. Nunca una descripción
+    jurídica ("Deudor De Pension") como identidad del cliente."""
+    for cand in (respuestas.get("nombre"),
+                 state.get("lead_nombre"),
+                 (state.get("contacto") or {}).get("nombre")):
+        if cand and _candidato_es_nombre(str(cand)):
+            return str(cand)
+    return None
+
 
 # Normalizadas con _norm_simple para el parser 0-LLM.
 _ELECCION_FICHA_RAW = (
@@ -187,14 +397,18 @@ def _interpretar_eleccion_handoff(q: str) -> str | None:
 
 def _precaptura_contacto(state: AgentState) -> dict | None:
     """Llena nombre/email del mensaje actual sin depender del routing.
-    No persiste: solo alimenta intake_respuestas en memoria."""
+    No persiste: solo alimenta intake_respuestas en memoria.
+
+    v23: el nombre pasa por _extraer_nombre_con_origen (semántico) y su
+    procedencia queda en la clave interna "_nombre_origen" de
+    intake_respuestas — la convención "_" del intake la excluye de
+    _publicas / upsert_lead.
+    """
     resp = dict(state.get("intake_respuestas") or {})
     q = state.get("query") or ""
 
-    if "nombre" not in resp and (m := _NOMBRE_RE.search(q)):
-        palabras = m.group(1).split()
-        if len(palabras) >= 2:
-            resp["nombre"] = " ".join(p.capitalize() for p in palabras)
+    if "nombre" not in resp and (hit := _extraer_nombre_con_origen(q)):
+        resp["nombre"], resp["_nombre_origen"] = hit
 
     if "email" not in resp and (m := _EMAIL_BUSCA.search(q)):
         resp["email"] = m.group(0).lower().replace(" ", "")
@@ -205,46 +419,65 @@ def _precaptura_contacto(state: AgentState) -> dict | None:
 def _hidratar_contacto(state: AgentState) -> dict | None:
     """Reconstruye datos de contacto desde TODAS las fuentes del hilo.
 
-    Alimenta tanto intake_respuestas (handoff/intake) como lead_nombre/
-    lead_email (booking), sin pisar datos válidos existentes.
+    v23 — REGLA DE INTEGRIDAD: ninguna fuente se hidrata sin validación
+    semántica. Un nombre legacy contaminado (checkpoint/PostgreSQL, p.ej.
+    "Deudor De Pension") se DESCARTA — no se propaga a intake_respuestas
+    ni vuelve a lead_* — y queda trazado en contacto["_nombres_rechazados"]
+    + log warning para la limpieza de datos históricos.
 
     Orden de prioridad:
-      1. intake_respuestas ya existentes
-      2. canal canónico `contacto` / campos lead_* (memoria larga)
-      3. regex (_NOMBRE_RE / _EMAIL_BUSCA) sobre el historial humano completo
-         (state["messages"] sobrevive a RESET_BOOKING vía add_messages)
-
-    Devuelve un dict de updates solo si hay novedades (checkpoint limpio).
+      0. REVALIDAR intake_respuestas (memoria corta): lo sucio se quita.
+      1. contacto / lead_* (memoria larga): se hidrata solo si válido;
+         su origen queda marcado como "legacy".
+      2. lead_*: se escriben solo si faltan; nunca se sobrescriben.
+      3. Regex semántico (_extraer_nombre_con_origen) sobre el historial
+         humano completo: origen "historial:<trigger>".
     """
     resp = dict(state.get("intake_respuestas") or {})
-    contacto = state.get("contacto") or {}
+    contacto = dict(state.get("contacto") or {})
     updates: dict = {}
+    sucios: list[str] = []
 
-    # 1) intake_respuestas: memoria corta del flujo actual
+    # 0) v23: revalidar memoria corta del flujo actual
+    if resp.get("nombre") and not _candidato_es_nombre(str(resp["nombre"])):
+        logger.warning("[hidratación] intake_respuestas.nombre contaminado "
+                       "=%r → descartado", resp["nombre"])
+        sucios.append(str(resp.pop("nombre")))
+        resp.pop("_nombre_origen", None)
+
+    # 1) memoria larga → memoria corta (solo si el valor es válido)
     if "nombre" not in resp:
-        if n := (contacto.get("nombre") or state.get("lead_nombre")):
-            resp["nombre"] = n
+        for cand in (contacto.get("nombre"), state.get("lead_nombre")):
+            if not cand:
+                continue
+            if _candidato_es_nombre(str(cand)):
+                resp["nombre"] = cand
+                contacto.setdefault("nombre_origen", "legacy")
+                break
+            logger.warning("[hidratación] nombre legacy inválido =%r → "
+                           "no se hidrata", cand)
+            sucios.append(str(cand))
     if "email" not in resp:
         if e := (contacto.get("email") or state.get("lead_email")):
             resp["email"] = e
 
     # 2) lead_*: memoria larga que booking lee directamente.
-    #    Solo se escriben si faltan; nunca se sobrescriben.
     if not state.get("lead_nombre") and resp.get("nombre"):
         updates["lead_nombre"] = resp["nombre"]
     if not state.get("lead_email") and resp.get("email"):
         updates["lead_email"] = resp["email"]
 
-    # 3) Fallback al historial humano si aún falta algo
+    # 3) Fallback semántico al historial humano si aún falta algo.
+    #    state["messages"] sobrevive a RESET_BOOKING vía add_messages.
     if "nombre" not in resp or "email" not in resp:
         for m in reversed(state.get("messages", [])):
             if m.type != "human":
                 continue
             txt = m.content if isinstance(m.content, str) else str(m.content)
-            if "nombre" not in resp and (mm := _NOMBRE_RE.search(txt)):
-                palabras = mm.group(1).split()
-                if len(palabras) >= 2:
-                    resp["nombre"] = " ".join(p.capitalize() for p in palabras)
+            if "nombre" not in resp and (hit := _extraer_nombre_con_origen(txt)):
+                resp["nombre"], origen = hit
+                resp["_nombre_origen"] = f"historial:{origen}"
+                contacto["nombre_origen"] = f"historial:{origen}"
             if "email" not in resp and (mm := _EMAIL_BUSCA.search(txt)):
                 resp["email"] = mm.group(0).lower().replace(" ", "")
             if "nombre" in resp and "email" in resp:
@@ -255,6 +488,13 @@ def _hidratar_contacto(state: AgentState) -> dict | None:
         updates["lead_nombre"] = resp["nombre"]
     if not state.get("lead_email") and resp.get("email"):
         updates["lead_email"] = resp["email"]
+
+    # 4) v23: trazabilidad de descartes + metadata de procedencia.
+    if sucios:
+        rechazados = list(contacto.get("_nombres_rechazados") or [])
+        contacto["_nombres_rechazados"] = [*rechazados, *sucios]
+    if contacto != (state.get("contacto") or {}):
+        updates["contacto"] = contacto
 
     if resp != (state.get("intake_respuestas") or {}):
         updates["intake_respuestas"] = resp
@@ -671,7 +911,22 @@ def handoff_humano(state: AgentState) -> AgentState:
 
     telefono = _telefono_cliente(state)
     contacto = state.get("contacto") or {}
-    nombre = respuestas.get("nombre") or state.get("lead_nombre") or "Sin nombre"
+
+    # v23: nunca usar un nombre que no pase el filtro semántico como
+    # identidad del lead. El crudo sospechoso se reporta aparte, para
+    # revisión humana, NO en el campo Nombre ni en el asunto del email.
+    nombre_crudo = (respuestas.get("nombre") or state.get("lead_nombre")
+                    or contacto.get("nombre"))
+    nombre = _nombre_presentable(state, respuestas) or "Sin nombre"
+    alerta_nombre = ""
+    if nombre_crudo and nombre == "Sin nombre":
+        logger.warning("[handoff] nombre descartado por filtro semántico: %r",
+                       nombre_crudo)
+        alerta_nombre = (
+            f"\n    <p><b>⚠️ Nombre capturado sospechoso (no usado):</b> "
+            f"{nombre_crudo} — revisar transcript adjunto.</p>"
+        )
+
     email = respuestas.get("email") or contacto.get("email") or "No disponible"
     modalidad = (contacto.get("modalidad_preferida")
                  or respuestas.get("modalidad_preferida") or "—")
@@ -679,7 +934,7 @@ def handoff_humano(state: AgentState) -> AgentState:
     email_body = f"""
     <h3>Nuevo lead derivado — Manzzo y Cía</h3>
     <p><b>Thread ID:</b> {tid}</p>
-    <p><b>Nombre:</b> {nombre}</p>
+    <p><b>Nombre:</b> {nombre}</p>{alerta_nombre}
     <p><b>Email:</b> {email}</p>
     <p><b>Modalidad preferida:</b> {modalidad}</p>
     <p><b>Teléfono:</b> {telefono or 'No disponible'}</p>
