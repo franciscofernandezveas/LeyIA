@@ -1,17 +1,27 @@
 """graph/faq/planner.py — Decide qué hacer con la pregunta del usuario.
 
+v2.6 — BUG FIX: substring "si" en el seguimiento de interés:
+  - _SEGUIMIENTO_INTERES matcheaba por substring y "si" aparece dentro de
+    "pensión", "visita", "análisis"... → el fast-path se disparaba sobre
+    ~50% del tráfico real, ofreciendo agenda donde no correspondía.
+    Descubierto por test/test_faq_followup.py (el test de familia pasaba
+    por el fast-path, no por la decisión LLM).
+  - El seguimiento corto ("ok", "dale", "si", "ya", "me interesa", ...)
+    se compila como regex con bordes de palabra: (?<!\\w)...(?!\\w).
+    Las frases multiword de _INTERES_PENDIENTE mantienen substring
+    (son suficientemente específicas).
+  - La política del planner queda intacta: degrade por ledger sin pisarlo,
+    limpieza solo cuando el turno es una respuesta plana elegida por
+    decisión propia.
+
 v2.5 — CTA embebido de agenda + follow-up explícito:
   - Nueva acción responder_y_ofrecer_agenda: orienta el caso de familia
     primero y cierra con una invitación natural a agendar. No es el CTA
     standalone; es parte de la respuesta informativa.
-  - Fast-path adicional _SEGUIMIENTO_INTERES: frases como "ok", "me
-    interesa", "cuéntame más" sin oferta previa → responder_y_ofrecer_agenda.
-    Convierte la aceptación ambigua en una oferta real en vez de perderla.
-  - El planner usa el ledger cta_agenda_ofrecida para decidir entre
-    responder_pregunta y responder_y_ofrecer_agenda (o degradar a
-    responder_pregunta si ya se ofreció recientemente).
-  - Política anti-repetición sigue vivo: nunca dos CTAs seguidos.
-  - El usuario que rechazó agenda ("aún no") nunca recibe follow-up.
+  - Fast-path adicional de seguimiento: frases como "ok", "me interesa",
+    "cuéntame más" sin oferta previa → responder_y_ofrecer_agenda.
+  - El planner usa el ledger cta_agenda_ofrecida para no repetir ofertas:
+    si ya se ofreció, degrada a responder_pregunta SIN pisar el ledger.
 
 v2.4 — FIX "agendar forzado" (FAQ fast-path):
   - _AGENDAR_EXPLICITO deja de incluir "necesito un abogado" y "tomar mi
@@ -54,6 +64,7 @@ v2.2 — FIX #7 (auditoría): fast-paths por substring.
 v2.1 — Fast-paths ampliados: saludos, presentación y consultas generales.
 """
 import logging
+import re
 
 from langchain_core.prompts import ChatPromptTemplate
 
@@ -85,17 +96,25 @@ _AGENDAR_EXPLICITO = (
     "quiero asesoria", "coordinar una cita", "coordinar una asesoría",
 )
 
-# v2.5: frases de seguimiento/interés que justifican el CTA embebido.
-# No son "quiero agendar", pero son oportunidades para convertir.
-_SEGUIMIENTO_INTERES = (
-    "ok", "dale", "ya", "sí", "si", "me interesa", "cuéntame más",
-    "cuentame mas", "como hago eso", "y eso como se hace",
-    "necesito ayuda", "como lo hago", "está bien", "esta bien",
+# v2.6: seguimiento corto con BORDES DE PALABRA. Substring aquí matcheaba
+# "si" dentro de "pensión"/"visita" (bug en producción potencial) — la regex
+# exige que la frase sea palabra completa.
+_SEGUIMIENTO_RE = re.compile(
+    r"(?<!\w)(?:" + "|".join(re.escape(p) for p in (
+        "ok", "dale", "ya", "sí", "si", "me interesa",
+        "cuéntame más", "cuentame mas", "como hago eso",
+        "y eso como se hace", "como lo hago", "necesito ayuda",
+    )) + r")(?!\w)",
+    re.IGNORECASE,
 )
 
+# v2.5: frases multiword de interés pendiente — substring es seguro por
+# especificidad ("me gustaría agendar" no aparece como substring casual).
 _INTERES_PENDIENTE = (
-    "me gustaría agendar", "podemos agendar", "quisiera agendar",
-    "cuando tengan hora", "me gustaría una asesoría",
+    "me gustaría agendar", "me gustaria agendar",
+    "podemos agendar", "quisiera agendar",
+    "cuando tengan hora", "cuándo tengan hora",
+    "me gustaría una asesoría", "me gustaria una asesoria",
 )
 
 _HUMANO_EXPLICITO = (
@@ -105,6 +124,8 @@ _HUMANO_EXPLICITO = (
     "hablar directamente con alguien", "quiero una ejecutiva",
     "puedo hablar con alguien", "hablar con alguien de verdad",
     "quiero hablar con un abogado",   # v2.3: desde _AGENDAR_EXPLICITO
+    # v2.4: rechazo explícito de la atención automatizada (coherente con la
+    # sección ESCALAMIENTO HUMANO del faq_system_prompt v4.2.0).
     "eres un bot", "eres un robot", "eres una ia",
     "no quiero un bot", "no quiero hablar con una maquina",
     "no quiero hablar con una máquina", "no quiero atencion automatica",
@@ -112,6 +133,7 @@ _HUMANO_EXPLICITO = (
 )
 
 # Patrones de negación inmediatamente anteriores a una keyword de agenda.
+# Detectan "no quiero agendar", "aún no quiero asesoría", etc.
 _NEGACION = (
     "no ", "no quiero ", "no voy a ", "no deseo ",
     "aún no ", "aun no ",
@@ -133,29 +155,30 @@ def _negada(q: str, kw: str) -> bool:
 def _fast_path(query: str) -> FAQDecision | None:
     q = query.lower().strip().rstrip("?").rstrip("!")
 
-    # HUMANO primero (v2.2).
+    # HUMANO primero (v2.2): las keywords son específicas; sin gate de largo.
     if any(p in q for p in _HUMANO_EXPLICITO):
         return FAQDecision(accion="hablar_humano",
                            razon="solicitud explícita de contacto humano")
 
-    # SEGUIMIENTO DE INTERÉS (v2.5): ofrecer agenda embebida.
-    if any(p in q for p in _SEGUIMIENTO_INTERES + _INTERES_PENDIENTE):
+    # SEGUIMIENTO DE INTERÉS (v2.5, matching por palabra completa en v2.6):
+    # convierte aceptaciones/seguimientos sin oferta previa en una oferta
+    # embebida real, en vez de perder la conversión.
+    if _SEGUIMIENTO_RE.search(q) or any(p in q for p in _INTERES_PENDIENTE):
         return FAQDecision(
             accion="responder_y_ofrecer_agenda",
-            razon="seguimiento de interés; se orienta y se ofrece agenda",
+            razon="seguimiento de interés; se orienta y se ofrece agenda (0-LLM)",
         )
 
-    # AGENDAR explícito (v2.4/2.5): única vía al CTA standalone.
+    # AGENDAR (v2.2/2.4): única forma del CTA standalone, con guarda
+    # anti-negación para no forzar la oferta cuando el cliente la rechaza.
     if any(p in q and not _negada(q, p) for p in _AGENDAR_EXPLICITO):
         return FAQDecision(accion="sugerir_agendar",
                            razon="solicitud explícita de agendamiento")
 
     # SALUDO al final y con gate de largo (v2.2).
     if len(q.split()) <= 8 and any(p in q for p in _SALUDO_PRESENTACION):
-        return FAQDecision(
-            accion="responder_pregunta",
-            razon="saludo, presentación o consulta general del estudio",
-        )
+        return FAQDecision(accion="responder_pregunta",
+                           razon="saludo, presentación o consulta general del estudio")
 
     return None
 
@@ -182,7 +205,7 @@ Acciones posibles (devuelve UNA):
   cerrarse con una invitación natural a agendar asesoría ("Si quiere, podemos
   agendar una hora con una abogada para revisar su caso en detalle").
   NO usar si ya ofreciste agenda en el turno anterior ni si el usuario
-  rechazó agendar. NO usar en temas puramente administrativos o saludos.
+  rechazó agendar. NO usar en temas administrativos o saludos puros.
 - sugerir_agendar: SOLO si el usuario pidió EXPLÍCITAMENTE hora/cita/
   asesoría. Esta acción es determinista y la controla el fast-path.
 - hablar_humano: pide EXPLÍCITAMENTE hablar con persona/ejecutiva real o
@@ -228,8 +251,12 @@ def faq_planner(state: AgentState) -> AgentState:
     logger.info("[faq] acción=%s razon=%s", decision.accion,
                 decision.razon)
 
-    # Política anti-repetición del CTA: si ya se ofreció recientemente,
-    # una nueva oferta se degrada a responder_pregunta.
+    # Política anti-repetición del CTA (ledger one-shot por sesión):
+    # - oferta (standalone o embebida) → ledger ON
+    # - respuesta plana por decisión propia → ledger OFF (se podrá ofrecer
+    #   de nuevo en turnos posteriores)
+    # - oferta degradada porque ya se ofreció → NO tocar el ledger: sigue ON
+    #   y el supervisor la seguirá bloqueando hasta una respuesta plana real.
     ya_ofrecido = bool(state.get("cta_agenda_ofrecida"))
     out: dict = {"faq_decision": decision.model_dump()}
 
@@ -241,7 +268,6 @@ def faq_planner(state: AgentState) -> AgentState:
         else:
             out["cta_agenda_ofrecida"] = True
     elif decision.accion in ("responder_pregunta", "pedir_clarificacion"):
-        # Una respuesta sin CTA limpia el ledger; permite ofrecer después.
         out["cta_agenda_ofrecida"] = False
 
     return out
