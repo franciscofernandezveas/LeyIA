@@ -22,6 +22,8 @@ loguean — quién decide el fallback es el nodo agendar_asesoria (mismo patrón
 "best-effort" que la sync con SheetDB).
 
 Changelog:
+  v6.1 — Corte horario configurable para el día siguiente y cálculo
+         del primer día hábil agendable.
   v6 — Anticipación mínima de un día calendario por defecto en lectura,
        creación y reagendamiento. primer_dia_agendable() pública para booking.
   v5 — Guard headless en _oauth_credentials (Railway no cuelga esperando
@@ -65,12 +67,14 @@ HORA_APERTURA = int(os.getenv("AGENDA_HORA_APERTURA", "9"))
 HORA_CIERRE = int(os.getenv("AGENDA_HORA_CIERRE", "18"))
 DIAS_HABILES = (0, 1, 2, 3, 4)                               # 0 = lunes
 
-# v6 — Anticipación: el estudio NUNCA agenda el mismo día. Mínimo 1 día
-# para que los abogados puedan programarse y preparar el caso.
+# v6 — Anticipación mínima en días calendario.
 ANTICIPACION_MIN_DIAS = int(os.getenv("AGENDA_ANTICIPACION_DIAS", "1"))
-# Guarda horaria residual dentro de los días ya agendables. Con DIAS=1 es
-# prácticamente no-op; si el estudio quisiera "24h estrictas" en vez de
-# "día siguiente", basta subir esto a 24 y ambas reglas componen solas.
+
+# v6.1 — Después de esta hora se añade un día de anticipación.
+# A la hora exacta del corte todavía aplica el mínimo calendario.
+AGENDA_CORTE_HORA_SIGUIENTE = int(os.getenv("AGENDA_CORTE_HORA_SIGUIENTE", "20"))
+
+# Guarda horaria residual dentro de los días ya agendables.
 ANTICIPACION_MIN_HORAS = int(os.getenv("AGENDA_ANTICIPACION_HORAS", "2"))
 
 
@@ -189,12 +193,23 @@ def check_auth_preflight() -> bool:
 # HELPERS
 # ---------------------------------------------------------------------------
 def primer_dia_agendable() -> date:
-    """Primer día calendario agendable según la política del estudio.
+    """Primer día hábil agendable según la política del estudio.
 
-    Booking importa esta función pública para interpretar y explicar la regla
-    sin duplicar la fórmula.
+    Aplica el mínimo de días calendario y añade un día si la hora local
+    supera el corte configurado. Si la fecha cae en fin de semana,
+    avanza hasta el siguiente día hábil. Booking puede usar esta función
+    para interpretar y explicar la política.
     """
-    return datetime.now(TZ).date() + timedelta(days=ANTICIPACION_MIN_DIAS)
+    ahora = datetime.now(TZ)
+    corte = time(AGENDA_CORTE_HORA_SIGUIENTE, 0)
+    dias = ANTICIPACION_MIN_DIAS
+    if ahora.time() > corte:
+        dias += 1
+
+    dia = ahora.date() + timedelta(days=dias)
+    while dia.weekday() not in DIAS_HABILES:
+        dia += timedelta(days=1)
+    return dia
 
 
 def _iso(s: str) -> datetime:
@@ -248,13 +263,12 @@ def _descripcion(lead: LeadCalendar) -> str:
 def horarios_disponibles(dia: date) -> list[datetime]:
     """Slots libres de DURACION_MIN dentro del horario hábil de `dia`
     (API freebusy). Devuelve [] si es fin de semana, si `dia` es anterior al
-    primer día agendable (v6 bloquea el mismo día por política) o si freebusy
-    falla.
+    primer día agendable según la política de anticipación o si freebusy falla.
     """
     if dia.weekday() not in DIAS_HABILES:
         return []
     if dia < primer_dia_agendable():
-        return []                                    # v6: mismo día bloqueado
+        return []
     apertura = datetime.combine(dia, time(HORA_APERTURA), TZ)
     cierre = datetime.combine(dia, time(HORA_CIERRE), TZ)
     try:

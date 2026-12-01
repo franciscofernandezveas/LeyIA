@@ -53,7 +53,7 @@ from core.contracts import AgentState
 from core.llm import LLM
 from graph.utils import _ahora_iso, _parse_dt, _parece_abort
 from graph.slot_match import extraer_dias_offset, match_slot
-from tools.google_calendar import ANTICIPACION_MIN_DIAS, TZ as GCAL_TZ
+from tools.google_calendar import primer_dia_agendable, TZ as GCAL_TZ
 
 from .contracts import BookingDecision
 
@@ -377,7 +377,7 @@ def booking_planner(state: AgentState) -> AgentState:
                     accion="pedir_otra_fecha",
                     # v4.6: el offset 0 identifica un pedido para hoy.
                     # La regeneración automática parte desde el mínimo.
-                    dias_offset=ANTICIPACION_MIN_DIAS,
+                    dias_offset=(primer_dia_agendable() - datetime.now(GCAL_TZ).date()).days,
                 ).model_dump()}
 
     decision = _fast_path(raw, stage, slots) \

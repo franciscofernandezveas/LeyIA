@@ -97,7 +97,6 @@ from graph.utils import (
     _cfg, _guardar_ai, _parse_dt, _primer_nombre, _recent_messages, _telefono_cliente,
 )
 from tools.google_calendar import (
-    ANTICIPACION_MIN_DIAS,  # v8.14
     DIRECCION_OFICINA,
     EventoAsesoria,
     LeadCalendar,
@@ -106,6 +105,7 @@ from tools.google_calendar import (
     consultar_evento_asesoria,
     crear_evento_asesoria,
     horarios_disponibles,
+    primer_dia_agendable,  # Calendar v6.1
     reagendar_evento,
 )
 
@@ -394,17 +394,19 @@ def _representativos(libres: list, k: int = AGENDA_HORAS_POR_DIA) -> list:
 def consultar_disponibilidad(state: AgentState) -> AgentState:
     d = state.get("booking_decision") or {}
     accion, off = d.get("accion"), d.get("dias_offset")
+    hoy = datetime.now(GCAL_TZ).date()
+    minimo_dias = (primer_dia_agendable() - hoy).days
 
     desde = state.get("agenda_ventana_desde") or 0
     pidio_hoy_turno = False
     if accion == "pedir_otra_fecha":
-        if off is not None and off < ANTICIPACION_MIN_DIAS:
+        if off is not None and off < minimo_dias:
             # v8.14: la política bloquea el día pedido antes de consultar cupos.
             pidio_hoy_turno = True
-            desde = ANTICIPACION_MIN_DIAS
+            desde = minimo_dias
         else:
             desde = off if off is not None else desde + AGENDA_SLOTS_VENTANA_DIAS
-    desde = max(desde, ANTICIPACION_MIN_DIAS)
+    desde = max(desde, minimo_dias)
     franja = d.get("franja") or state.get("booking_franja")
 
     # Preserva el pedido para hoy hecho antes de la captura del wizard.
@@ -414,7 +416,6 @@ def consultar_disponibilidad(state: AgentState) -> AgentState:
         return {"booking_signal": "ventana_agotada",
                 "agenda_dia_sin_cupos": None, "agenda_mismo_dia": None}
 
-    hoy = datetime.now(GCAL_TZ).date()
     dia_pedido = (hoy + timedelta(days=off)
                   if accion == "pedir_otra_fecha" and off is not None
                   and not pidio_hoy_turno else None)
@@ -901,7 +902,9 @@ def confirmar_y_crear(state: AgentState) -> AgentState:
                             "booking_match": None,
                             "booking_franja": "manana" if elegido.hour < 13 else "tarde",
                             "agenda_ventana_desde": max(
-                                ANTICIPACION_MIN_DIAS, (elegido.date() - hoy).days),
+                                (primer_dia_agendable() - hoy).days,
+                                (elegido.date() - hoy).days,
+                            ),
                             "agenda_dia_sin_cupos": None,
                         }
 
