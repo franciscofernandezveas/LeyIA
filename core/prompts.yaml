@@ -1,8 +1,12 @@
 # ============================================================================
 # PROMPTS DEL AGENTE — Manzzo y Cía (dominio: derecho de familia, Chile)
-# Versión: 5.2.0
+# Versión: 5.3.0
 #
 # Changelog:
+#   v5.3.0 - Plantillas de agenda:
+#     * agenda_mismo_dia explica la anticipación mínima de un día cuando
+#       el cliente pide una cita para hoy.
+#     * agenda_cancelada centraliza el mensaje de confirmación de cancelación.
 #   v5.2.0 - Causa completa pasa de precio fijo a cotización (instrucción
 #     del estudio, 06/11):
 #     * Se elimina el valor fijo de $500.000 (y la referencia a 12 cuotas
@@ -325,6 +329,14 @@ atencion:
 
   agenda_pedir_modalidad: "¿Qué modalidad prefiere? Responda: 1) Online por Google Meet o 2) Presencial en nuestra oficina de Santiago Centro:"
 
+  # v5.3.0 — Política de anticipación (mínimo 1 día). Prefijo one-shot que
+  # booking antepone a la propuesta SOLO cuando el cliente pidió "hoy"
+  # explícitamente. La propuesta que sigue ya parte desde mañana; no
+  # repetir el aviso ahí. Sin placeholders (TEMPLATE_ARGS: set()).
+  agenda_mismo_dia: |
+    Para preparar cada caso como corresponde, las asesorías se agendan con
+    al menos un día de anticipación; no tomamos horas el mismo día.
+
   agenda_proponer_slots: |
     {nombre}, estos son los próximos horarios disponibles para la asesoría:
     {opciones}
@@ -356,6 +368,12 @@ atencion:
     Su asesoría ya está agendada para el {fecha} a las {hora_inicio} hrs.
     Si necesita reagendar, cancelar o agregar antecedentes a su caso,
     indíquemelo por este medio.
+
+  # v5.3.0 — Regularización: esta clave solo existía como fallback
+  # hardcodeado en cancelar_cita (graph/booking/nodes.py). Ahora el texto
+  # vive donde corresponde y queda validado por el contrato de _cfg().
+  agenda_cancelada: |
+    Su cita ha sido cancelada. Si desea, puedo agendar una nueva.
 
   agenda_cierre: |
     Entendido. Quedo atenta por si desea retomar el agendamiento o si

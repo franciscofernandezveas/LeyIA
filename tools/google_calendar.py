@@ -22,6 +22,8 @@ loguean — quién decide el fallback es el nodo agendar_asesoria (mismo patrón
 "best-effort" que la sync con SheetDB).
 
 Changelog:
+  v6 — Anticipación mínima de un día calendario por defecto en lectura,
+       creación y reagendamiento. primer_dia_agendable() pública para booking.
   v5 — Guard headless en _oauth_credentials (Railway no cuelga esperando
        un browser inexistente; falla rápido con instrucciones) +
        check_auth_preflight() como smoke test post-deploy / post-rotación.
@@ -62,6 +64,13 @@ DURACION_MIN = int(os.getenv("ASESORIA_DURACION_MIN", "30"))
 HORA_APERTURA = int(os.getenv("AGENDA_HORA_APERTURA", "9"))
 HORA_CIERRE = int(os.getenv("AGENDA_HORA_CIERRE", "18"))
 DIAS_HABILES = (0, 1, 2, 3, 4)                               # 0 = lunes
+
+# v6 — Anticipación: el estudio NUNCA agenda el mismo día. Mínimo 1 día
+# para que los abogados puedan programarse y preparar el caso.
+ANTICIPACION_MIN_DIAS = int(os.getenv("AGENDA_ANTICIPACION_DIAS", "1"))
+# Guarda horaria residual dentro de los días ya agendables. Con DIAS=1 es
+# prácticamente no-op; si el estudio quisiera "24h estrictas" en vez de
+# "día siguiente", basta subir esto a 24 y ambas reglas componen solas.
 ANTICIPACION_MIN_HORAS = int(os.getenv("AGENDA_ANTICIPACION_HORAS", "2"))
 
 
@@ -179,6 +188,15 @@ def check_auth_preflight() -> bool:
 # ---------------------------------------------------------------------------
 # HELPERS
 # ---------------------------------------------------------------------------
+def primer_dia_agendable() -> date:
+    """Primer día calendario agendable según la política del estudio.
+
+    Booking importa esta función pública para interpretar y explicar la regla
+    sin duplicar la fórmula.
+    """
+    return datetime.now(TZ).date() + timedelta(days=ANTICIPACION_MIN_DIAS)
+
+
 def _iso(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
@@ -229,9 +247,14 @@ def _descripcion(lead: LeadCalendar) -> str:
 # ---------------------------------------------------------------------------
 def horarios_disponibles(dia: date) -> list[datetime]:
     """Slots libres de DURACION_MIN dentro del horario hábil de `dia`
-    (API freebusy). [] si es fin de semana o si freebusy falla."""
+    (API freebusy). Devuelve [] si es fin de semana, si `dia` es anterior al
+    primer día agendable (v6 bloquea el mismo día por política) o si freebusy
+    falla.
+    """
     if dia.weekday() not in DIAS_HABILES:
         return []
+    if dia < primer_dia_agendable():
+        return []                                    # v6: mismo día bloqueado
     apertura = datetime.combine(dia, time(HORA_APERTURA), TZ)
     cierre = datetime.combine(dia, time(HORA_CIERRE), TZ)
     try:
@@ -257,10 +280,14 @@ def horarios_disponibles(dia: date) -> list[datetime]:
     return slots
 
 
-def proximos_slots(desde_dias: int = 0, hasta_dias: int = 7,
-                   total_max: int = 3) -> list[datetime]:
+def proximos_slots(desde_dias: int = ANTICIPACION_MIN_DIAS,    # v6: antes 0
+                   hasta_dias: int = 7, total_max: int = 3) -> list[datetime]:
     """Próximos slots libres: 1 por día hábil, alternando mañana/tarde
-    para dar variedad. Lo usa nodes.py al proponer horarios al cliente."""
+    para dar variedad. Lo usa nodes.py al proponer horarios al cliente.
+
+    Con `desde_dias=0` explícito, horarios_disponibles devuelve [] para hoy
+    con la política por defecto y la búsqueda sigue con los días siguientes.
+    """
     hoy = datetime.now(TZ).date()
     slots: list[datetime] = []
     for delta in range(desde_dias, desde_dias + hasta_dias):
@@ -282,6 +309,11 @@ def crear_evento_asesoria(
     Si `inicio` viene naive se asume hora local del estudio (TZ)."""
     if inicio.tzinfo is None:
         inicio = inicio.replace(tzinfo=TZ)
+    if inicio.astimezone(TZ).date() < primer_dia_agendable():  # v6
+        logger.warning("agendar %s bloqueado por política de anticipación "
+                       "(mínimo %d día/s)", inicio.isoformat(),
+                       ANTICIPACION_MIN_DIAS)
+        return None
     fin = inicio + timedelta(minutes=DURACION_MIN)
 
     body: dict = {
@@ -346,6 +378,11 @@ def reagendar_evento(evento_id: str,
                      nuevo_inicio: datetime) -> EventoAsesoria | None:
     if nuevo_inicio.tzinfo is None:
         nuevo_inicio = nuevo_inicio.replace(tzinfo=TZ)
+    if nuevo_inicio.astimezone(TZ).date() < primer_dia_agendable():  # v6
+        logger.warning("reagendar %s bloqueado por política de anticipación "
+                       "(mínimo %d día/s)", nuevo_inicio.isoformat(),
+                       ANTICIPACION_MIN_DIAS)
+        return None
     fin = nuevo_inicio + timedelta(minutes=DURACION_MIN)
     body = {"start": {"dateTime": nuevo_inicio.isoformat(), "timeZone": str(TZ)},
             "end": {"dateTime": fin.isoformat(), "timeZone": str(TZ)}}

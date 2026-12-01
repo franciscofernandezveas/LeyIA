@@ -1,5 +1,9 @@
 """graph/booking/nodes.py — Acciones del sub-agente BOOKING.
 
+v8.14 — Política de anticipación y aviso de agenda:
+  - Las búsquedas y la regeneración de slots respetan el mínimo de Calendar.
+  - El pedido para hoy muestra la política una vez antes de las alternativas.
+
 v8.13 — Procedencia de identidad (coherente con graph/nodes.py v23):
   El skip del paso de nombre ya NO se decide por la mera presencia de
   lead_nombre: un nombre contaminado heredado ("Deudor De Pension") hacía
@@ -93,6 +97,7 @@ from graph.utils import (
     _cfg, _guardar_ai, _parse_dt, _primer_nombre, _recent_messages, _telefono_cliente,
 )
 from tools.google_calendar import (
+    ANTICIPACION_MIN_DIAS,  # v8.14
     DIRECCION_OFICINA,
     EventoAsesoria,
     LeadCalendar,
@@ -391,16 +396,28 @@ def consultar_disponibilidad(state: AgentState) -> AgentState:
     accion, off = d.get("accion"), d.get("dias_offset")
 
     desde = state.get("agenda_ventana_desde") or 0
+    pidio_hoy_turno = False
     if accion == "pedir_otra_fecha":
-        desde = off if off is not None else desde + AGENDA_SLOTS_VENTANA_DIAS
+        if off is not None and off < ANTICIPACION_MIN_DIAS:
+            # v8.14: la política bloquea el día pedido antes de consultar cupos.
+            pidio_hoy_turno = True
+            desde = ANTICIPACION_MIN_DIAS
+        else:
+            desde = off if off is not None else desde + AGENDA_SLOTS_VENTANA_DIAS
+    desde = max(desde, ANTICIPACION_MIN_DIAS)
     franja = d.get("franja") or state.get("booking_franja")
 
+    # Preserva el pedido para hoy hecho antes de la captura del wizard.
+    pidio_hoy = pidio_hoy_turno or bool(state.get("agenda_mismo_dia"))
+
     if desde > AGENDA_VENTANA_MAX_DIAS:
-        return {"booking_signal": "ventana_agotada", "agenda_dia_sin_cupos": None}
+        return {"booking_signal": "ventana_agotada",
+                "agenda_dia_sin_cupos": None, "agenda_mismo_dia": None}
 
     hoy = datetime.now(GCAL_TZ).date()
     dia_pedido = (hoy + timedelta(days=off)
-                  if accion == "pedir_otra_fecha" and off is not None else None)
+                  if accion == "pedir_otra_fecha" and off is not None
+                  and not pidio_hoy_turno else None)
 
     elegidos, dias_ok, libres_pedido = [], 0, None
     for delta in range(desde, AGENDA_VENTANA_MAX_DIAS + 1):
@@ -416,12 +433,13 @@ def consultar_disponibilidad(state: AgentState) -> AgentState:
 
     if not elegidos:
         return {"booking_signal": "ventana_agotada", "booking_franja": franja,
-                "agenda_dia_sin_cupos": None}
+                "agenda_dia_sin_cupos": None, "agenda_mismo_dia": None}
 
     nuevos = [s.isoformat() for s in elegidos]
     if nuevos == (state.get("slots_propuestos") or []):
         logger.info("[booking] tanda idéntica re-propuesta → duda lateral")
-        return {"booking_signal": "tanda_repetida", "agenda_dia_sin_cupos": None}
+        return {"booking_signal": "tanda_repetida",
+                "agenda_dia_sin_cupos": None, "agenda_mismo_dia": None}
 
     sin_cupos = None
     if dia_pedido is not None and libres_pedido == []:
@@ -430,11 +448,13 @@ def consultar_disponibilidad(state: AgentState) -> AgentState:
     return {"slots_propuestos": nuevos,
             "agenda_ventana_desde": desde,
             "booking_franja": franja,
-            "agenda_dia_sin_cupos": sin_cupos}
+            "agenda_dia_sin_cupos": sin_cupos,
+            "agenda_mismo_dia": True if pidio_hoy else None}
 
 
 def _intro_proponer_slots(state: AgentState, señal: str | None,
-                          sin_cupos: str | None) -> str:
+                          sin_cupos: str | None,
+                          mismo_dia: bool = False) -> str:
     """Texto introductorio cuando los horarios se muestran por interactive.
     No incluye la lista numerada — esa vive en los botones/lista nativos."""
     atn = _cfg()["atencion"]
@@ -444,7 +464,10 @@ def _intro_proponer_slots(state: AgentState, señal: str | None,
         base = atn["agenda_slot_ocupado"].format(nombre=nombre, opciones="")
     else:
         base = atn["agenda_proponer_slots"].format(nombre=nombre, opciones="")
-        if sin_cupos:
+        # El aviso de política tiene prioridad sobre el aviso de cupos.
+        if mismo_dia:
+            base = f"{atn['agenda_mismo_dia'].strip()}\n\n{base}"
+        elif sin_cupos:
             base = (f"Para *{sin_cupos}* no me quedan horas, "
                     f"pero tengo estas alternativas:\n\n{base}")
 
@@ -455,6 +478,7 @@ def proponer_slots(state: AgentState) -> AgentState:
     atn = _cfg()["atencion"]
     slots = _slots(state)
     señal = state.get("booking_signal")
+    mismo_dia = bool(state.get("agenda_mismo_dia"))  # v8.14
     interactive = _interactive_slots(slots)
 
     if interactive is None:
@@ -462,8 +486,11 @@ def proponer_slots(state: AgentState) -> AgentState:
         response = atn["agenda_proponer_slots"].format(
             nombre=_primer_nombre(state.get("lead_nombre")),
             opciones=_opciones(slots))
+        if mismo_dia and señal != "slot_stale":
+            response = f"{atn['agenda_mismo_dia'].strip()}\n\n{response}"
     else:
-        response = _intro_proponer_slots(state, señal, state.get("agenda_dia_sin_cupos"))
+        response = _intro_proponer_slots(
+            state, señal, state.get("agenda_dia_sin_cupos"), mismo_dia)
 
     _guardar_ai(state, response)
     return {"response": response,
@@ -472,6 +499,7 @@ def proponer_slots(state: AgentState) -> AgentState:
             "booking_stage": "propuesta",
             "booking_signal": None,
             "agenda_dia_sin_cupos": None,
+            "agenda_mismo_dia": None,  # v8.14: el aviso se consume aquí
             "booking_match": None,
             "booking_match_candidatos": [],
             "booking_attempts": 0,
@@ -865,12 +893,15 @@ def confirmar_y_crear(state: AgentState) -> AgentState:
                     evento = actual[0]
                 else:
                     if elegido not in horarios_disponibles(elegido.date()):
+                        # v8.14: tras medianoche, la política también puede
+                        # dejar fuera un horario que aún figuraba en la propuesta.
                         logger.warning("[booking] slot %s se ocupó post-propuesta", elegido)
                         return {
                             "booking_signal": "slot_stale",
                             "booking_match": None,
                             "booking_franja": "manana" if elegido.hour < 13 else "tarde",
-                            "agenda_ventana_desde": max(0, (elegido.date() - hoy).days),
+                            "agenda_ventana_desde": max(
+                                ANTICIPACION_MIN_DIAS, (elegido.date() - hoy).days),
                             "agenda_dia_sin_cupos": None,
                         }
 

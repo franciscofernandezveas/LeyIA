@@ -1,5 +1,10 @@
 """graph/utils.py — Helpers transversales del grafo padre e intake.
 
+v1.10 — Contratos de agenda:
+  - Reinicia agenda_mismo_dia al cerrar el flujo de agendamiento.
+  - Exige agenda_mismo_dia y agenda_cancelada sin placeholders.
+  - Elimina las constantes TTL duplicadas de este módulo.
+
 v1.9 — FIX saludos reiterados + bug riesgo + contrato intake_skipped:
   - Añade `_apertura_pres` para que solo la primera respuesta del hilo
     anteponga el disclosure.
@@ -45,10 +50,6 @@ PROMPTS_PATH = Path(__file__).resolve().parents[1] / "core" / "prompts.yaml"
 ESCALATIONS_DIR = Path("escalations")
 WA_TEXTO_MAX = 900
 
-AGENDA_CAPTURA_TTL_HORAS = 24
-INTAKE_TTL_HORAS = 24
-
-
 # ---------------------------------------------------------------------------
 # Resets de estado transitorio
 # ---------------------------------------------------------------------------
@@ -85,6 +86,7 @@ RESET_BOOKING = {
     "agenda_ventana_desde": 0,
     "booking_franja": None,
     "agenda_dia_sin_cupos": None,
+    "agenda_mismo_dia": None,          # ← v1.10: one-shot no se fuga entre flujos
     "lead_modalidad": None,
 }
 
@@ -118,7 +120,8 @@ REQUIRED_KEYS = {
                  "agenda_reintento_slots", "agenda_sin_horarios",
                  "agenda_confirmada", "agenda_slot_ocupado",
                  "agenda_eleccion_ambigua", "agenda_abortado",
-                 "agenda_lateral_system"},
+                 "agenda_lateral_system",
+                 "agenda_mismo_dia", "agenda_cancelada"},   # ← v1.10
     "classification": {"system_prompt", "few_shot_examples"},
     "intake": {"aviso_saltar", "sin_consentimiento", "reanudar",
                "derivacion_parcial", "cierre_abandono"},
@@ -149,6 +152,8 @@ TEMPLATE_ARGS = {
     "atencion.agenda_eleccion_ambigua": {"opciones"},
     "atencion.agenda_abortado": set(),
     "atencion.agenda_lateral_system": {"opciones"},
+    "atencion.agenda_mismo_dia": set(),       # ← v1.10: sin placeholders
+    "atencion.agenda_cancelada": set(),       # ← v1.10
     "intake.apertura_ia": set(),           # ← v1.9
     "intake.apertura_expectativa": set(),
     "intake.aviso_saltar": set(),

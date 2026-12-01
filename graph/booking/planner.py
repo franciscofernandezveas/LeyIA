@@ -1,5 +1,10 @@
 """graph/booking/planner.py — Comprensión del turno de agendamiento.
 
+v4.6 — Anticipación mínima de agenda:
+  - Regenera slots vencidos desde el primer día permitido.
+  - Conserva el pedido de hoy en la entrada al wizard.
+  - Precisa los offsets de hoy y mañana en el prompt de decisión.
+
 v4.5 — FIX #9 (auditoría): el planner deja de escribir lead_nombre,
   lead_email y lead_modalidad al canal. Esos campos los escribe SOLO
   procesar_captura tras pasar _v_nombre/_v_email/_v_modalidad. Antes, un
@@ -48,7 +53,7 @@ from core.contracts import AgentState
 from core.llm import LLM
 from graph.utils import _ahora_iso, _parse_dt, _parece_abort
 from graph.slot_match import extraer_dias_offset, match_slot
-from tools.google_calendar import TZ as GCAL_TZ
+from tools.google_calendar import ANTICIPACION_MIN_DIAS, TZ as GCAL_TZ
 
 from .contracts import BookingDecision
 
@@ -305,7 +310,9 @@ Señal anterior: {señal}
 
 Reglas:
 - "la primera", "opción 3" → elegir_horario con elección 1-based.
-- "por la mañana"/"en la tarde" → filtrar_franja; "mañana" A SOLAS es el día siguiente.
+- "por la mañana"/"en la tarde" → filtrar_franja.
+- "mañana" A SOLAS = día siguiente (dias_offset=1); "hoy" = dias_offset=0
+  y el mismo día NUNCA es agendable (política del estudio).
 - Día de semana o fecha específica no en opciones → pedir_otra_fecha.
 - elegir_horario SOLO si se refiere a una opción vigente.
 - consultar = duda lateral SIN avanzar el flujo.
@@ -350,19 +357,28 @@ def booking_planner(state: AgentState) -> AgentState:
     # FIX v4: primer ingreso al booking → siempre iniciar wizard de captura
     if stage is None:
         logger.info("[booking] primer ingreso → iniciar wizard de captura")
-        return {**init,
-                "booking_decision": BookingDecision(accion="iniciar_wizard").model_dump(),
-                "booking_stage": "captura_nombre",
-                "booking_match": None,
-                "booking_match_candidatos": [],
-                "booking_signal": None}
+        out = {**init,
+               "booking_decision": BookingDecision(accion="iniciar_wizard").model_dump(),
+               "booking_stage": "captura_nombre",
+               "booking_match": None,
+               "booking_match_candidatos": [],
+               "booking_signal": None}
+        # v4.6: la primera propuesta tras la captura explica la política
+        # si el cliente pidió hoy al iniciar el agendamiento.
+        if extraer_dias_offset(raw, datetime.now(GCAL_TZ).date()) == 0:
+            out["agenda_mismo_dia"] = True
+        return out
 
     # Guard: slots vencidos
     if stage == "propuesta" and slots and min(slots) < datetime.now(GCAL_TZ):
         logger.info("[booking] slots vencidos → regenerar propuesta")
         return {**init, "booking_signal": None,
                 "booking_decision": BookingDecision(
-                    accion="pedir_otra_fecha", dias_offset=0).model_dump()}
+                    accion="pedir_otra_fecha",
+                    # v4.6: el offset 0 identifica un pedido para hoy.
+                    # La regeneración automática parte desde el mínimo.
+                    dias_offset=ANTICIPACION_MIN_DIAS,
+                ).model_dump()}
 
     decision = _fast_path(raw, stage, slots) \
         or _decidir_llm(state, slots) \

@@ -228,6 +228,7 @@ class AgentState(TypedDict, total=False):
     agenda_ventana_desde: int
     agenda_started_en: str
     agenda_dia_sin_cupos: str | None
+    agenda_mismo_dia: bool | None   # v8.14 — cliente pidió "hoy"; explicar política 1 vez (one-shot)
     booking_privacidad_dicha: bool
     booking: dict
 
