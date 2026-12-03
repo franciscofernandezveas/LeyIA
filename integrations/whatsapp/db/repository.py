@@ -167,6 +167,45 @@ async def _attribute_followup(session, tid, received, wamid, conversation):
     """), {"tid": tid, "sid": session_id, "events": json.dumps(events)})
     audit.scalar_one()
 
+    if not reactivated:
+        return
+
+    target_conversation_id = str(conversation["conversation_id"])
+
+    if target_conversation_id == session_id:
+        raise RuntimeError(
+            "Reactivación inconsistente: la conversación destino "
+            "coincide con la conversación origen"
+        )
+
+    alert = await session.execute(text("""
+        UPDATE conversations
+        SET
+            followup_reactivation_alert_at = :reactivated_at,
+            followup_reactivation_ack_at = NULL,
+            followup_reactivation_followup_id =
+                CAST(:followup_id AS uuid),
+            followup_reactivation_source_conversation_id =
+                CAST(:source_conversation_id AS uuid)
+        WHERE id = CAST(:target_conversation_id AS uuid)
+          AND thread_id = :tid
+          AND closed_at IS NULL
+        RETURNING id::text
+    """), {
+        "reactivated_at": followup["responded_at"],
+        "followup_id": followup_id,
+        "source_conversation_id": session_id,
+        "target_conversation_id": target_conversation_id,
+        "tid": tid,
+    })
+
+    if alert.scalar_one_or_none() is None:
+        raise RuntimeError(
+            "No se pudo proyectar la alerta de reactivación del "
+            f"follow-up {followup_id} en la conversación "
+            f"{target_conversation_id}"
+        )
+
 
 async def register_message(message: WhatsAppMessage) -> str:
     tid = wa_thread_id(message.customer_phone)
@@ -180,8 +219,8 @@ async def register_message(message: WhatsAppMessage) -> str:
             customer_phone=message.customer_phone,
             message_type=message.message_type,
             content=message.text,
-            thread_id=tid,
             meta_timestamp=received,
+            thread_id=tid,
         )
         .on_conflict_do_nothing(index_elements=["whatsapp_message_id"])
         .returning(MessageRecord.id)
