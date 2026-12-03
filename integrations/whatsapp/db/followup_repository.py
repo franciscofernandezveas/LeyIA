@@ -1,3 +1,5 @@
+import json
+
 from sqlalchemy import text
 
 from .connection import async_session
@@ -154,27 +156,71 @@ async def claim(job):
 
 
 async def finish(job, status, reason=None, provider_id=None):
-    await execute(
-        """
-        UPDATE whatsapp_followups
-        SET status = :status,
-            reason = :reason,
-            provider_message_id = :pid,
-            sent_at = CASE WHEN :status = 'sent' THEN now() ELSE sent_at END
-        WHERE id = :id
-          AND source_wamid = :source
-          AND attempt = :attempt
-          AND status = 'processing'
-        """,
-        dict(
-            id=job["id"],
-            source=job["source_wamid"],
-            attempt=job["attempt"],
-            status=status,
-            reason=reason,
-            pid=provider_id,
-        ),
-    )
+    async with async_session.begin() as session:
+        result = await session.execute(
+            text("""
+                UPDATE whatsapp_followups
+                SET status = :status,
+                    reason = :reason,
+                    provider_message_id = :pid,
+                    sent_at = CASE WHEN :status = 'sent' THEN now() ELSE sent_at END
+                WHERE id = :id
+                  AND source_wamid = :source
+                  AND attempt = :attempt
+                  AND status = 'processing'
+                RETURNING id, sent_at
+            """),
+            dict(
+                id=job["id"],
+                source=job["source_wamid"],
+                attempt=job["attempt"],
+                status=status,
+                reason=reason,
+                pid=provider_id,
+            ),
+        )
+        row = result.mappings().one_or_none()
+        if row is None or status != "sent":
+            return row
+
+        session_id = str(job["session_id"])
+        thread_id = job["thread_id"]
+        event = {
+            "type": "followup_sent",
+            "followup_id": str(row["id"]),
+            "session_id": session_id,
+            "thread_id": thread_id,
+            "source_wamid": job["source_wamid"],
+            "kind": job["kind"],
+            "attempt": job["attempt"],
+            "body": job["body"],
+            "provider_message_id": provider_id,
+            "sent_at": row["sent_at"].isoformat(),
+        }
+        audit = await session.execute(
+            text("""
+                UPDATE conversations
+                SET metadata = jsonb_set(
+                    COALESCE(metadata, '{}'::jsonb),
+                    '{followup_events}',
+                    COALESCE(metadata->'followup_events', '[]'::jsonb)
+                        || CAST(:event AS jsonb),
+                    true
+                )
+                WHERE id::text = :session_id
+                  AND thread_id = :thread_id
+            """),
+            dict(
+                session_id=session_id,
+                thread_id=thread_id,
+                event=json.dumps(event, ensure_ascii=False),
+            ),
+        )
+        if audit.rowcount != 1:
+            raise RuntimeError(
+                f"No se pudo guardar la auditoría del follow-up {row['id']}"
+            )
+        return row
 
 
 async def chain_next(job, delay_min, max_attempts, body):

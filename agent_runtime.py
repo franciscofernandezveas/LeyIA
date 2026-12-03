@@ -11,6 +11,8 @@ Evita duplicar pending_interrupts, state_values, invoke_sync, etc.
 import asyncio
 import logging
 
+from langchain_core.messages import AIMessage
+
 from core.contracts import make_config
 from graph.builder import agent_graph
 
@@ -65,6 +67,46 @@ def state_values(config: dict) -> dict:
     except Exception as e:
         logger.warning(f"get_state values falló: {e}")
         return {}
+
+
+def _message_id(message):
+    if isinstance(message, dict):
+        return message.get("id")
+    return getattr(message, "id", None)
+
+
+def append_followup_message(
+    config: dict,
+    followup_id: str,
+    body: str,
+    provider_message_id: str,
+    kind: str,
+    attempt: int,
+    sent_at,
+) -> bool:
+    """Agrega al checkpoint un follow-up ya enviado."""
+    snapshot = agent_graph.get_state(config)
+    values = (snapshot.values or {}) if snapshot else {}
+
+    for message in values.get("messages") or []:
+        if _message_id(message) == provider_message_id:
+            return False
+
+    message = AIMessage(
+        content=body,
+        id=provider_message_id,
+        additional_kwargs={
+            "origin": "whatsapp_followup",
+            "followup_id": followup_id,
+            "kind": kind,
+            "attempt": attempt,
+            "provider_message_id": provider_message_id,
+            "sent_at": sent_at.isoformat(),
+        },
+    )
+
+    agent_graph.update_state(config, {"messages": [message]})
+    return True
 
 
 def invoke_sync(payload: dict, config: dict):

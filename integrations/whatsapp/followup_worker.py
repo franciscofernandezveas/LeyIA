@@ -2,7 +2,15 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
-from agent_runtime import graph_config, in_executor, pending_interrupts, state_values
+from sqlalchemy.exc import DBAPIError, TimeoutError as SQLTimeoutError
+
+from agent_runtime import (
+    append_followup_message,
+    graph_config,
+    in_executor,
+    pending_interrupts,
+    state_values,
+)
 
 from . import followup as policy
 from .client import send_followup_text
@@ -63,6 +71,17 @@ async def schedule_followup(msg, reply):
     )
 
 
+def _is_retryable_sql_error(exc):
+    if isinstance(exc, SQLTimeoutError):
+        return True
+    sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+    return (
+        exc.connection_invalidated
+        or (sqlstate or "").startswith("08")
+        or sqlstate in {"40001", "40P01", "55P03", "57P01", "57P02", "57P03"}
+    )
+
+
 async def process(job):
     from .handler import _locks
 
@@ -109,21 +128,79 @@ async def process(job):
         try:
             result = await send_followup_text(job["customer_phone"], job["body"])
             pid = (result.get("messages") or [{}])[0].get("id")
-            await repo.finish(job, "sent" if pid else "unknown", provider_id=pid)
-            logger.info("[FOLLOWUP] dispatch result: %s", "sent" if pid else "unknown")
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Followup dispatch uncertain: %s", job["id"])
             await repo.finish(job, "unknown", "dispatch_error")
-        else:
-            if pid and job["kind"] == "generic":
-                await repo.chain_next(
-                    job,
-                    policy.GENERIC_CHAIN_DELAY_MIN,
-                    policy.GENERIC_MAX_ATTEMPTS,
-                    policy.GENERIC_BODY_2,
+            return
+
+        if not pid:
+            await repo.finish(job, "unknown")
+            logger.warning("[FOLLOWUP] dispatch without provider id: %s", job["id"])
+            return
+
+        for delay in (1, 2, None):
+            try:
+                finished = await repo.finish(job, "sent", provider_id=pid)
+                break
+            except (DBAPIError, SQLTimeoutError) as exc:
+                if delay is None or not _is_retryable_sql_error(exc):
+                    logger.exception(
+                        "[FOLLOWUP] SQL persistence failed: job=%s provider_id=%s",
+                        job["id"],
+                        pid,
+                    )
+                    return
+                logger.warning(
+                    "[FOLLOWUP] retrying SQL persistence: job=%s provider_id=%s",
+                    job["id"],
+                    pid,
                 )
+                await asyncio.sleep(delay)
+
+        if not finished:
+            logger.error(
+                "[FOLLOWUP] WhatsApp send accepted but finish denied: "
+                "job=%s provider_id=%s",
+                job["id"],
+                pid,
+            )
+            return
+
+        try:
+            await in_executor(
+                append_followup_message,
+                config,
+                str(job["id"]),
+                job["body"],
+                pid,
+                job["kind"],
+                job["attempt"],
+                finished["sent_at"],
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "[FOLLOWUP] checkpoint projection failed; retry from followup_sent: "
+                "job=%s session_id=%s thread_id=%s provider_id=%s",
+                job["id"],
+                job["session_id"],
+                job["thread_id"],
+                pid,
+            )
+            return
+
+        logger.info("[FOLLOWUP] dispatch result: sent")
+
+        if job["kind"] == "generic":
+            await repo.chain_next(
+                job,
+                policy.GENERIC_CHAIN_DELAY_MIN,
+                policy.GENERIC_MAX_ATTEMPTS,
+                policy.GENERIC_BODY_2,
+            )
 
 
 async def followup_loop():

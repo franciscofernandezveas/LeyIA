@@ -5,6 +5,7 @@ Sesiones: cada 24h de inactividad se cierra la conversación activa y se
 crea una nueva al recibir el siguiente mensaje. Se controla con la env var
 CONVERSATION_TTL_HORAS (default 24).
 """
+import json
 import logging
 import os
 
@@ -24,79 +25,153 @@ logger = logging.getLogger(__name__)
 SESSION_TTL_HORAS = int(os.getenv("CONVERSATION_TTL_HORAS", "24"))
 
 
-async def ensure_conversation(thread_id: str, phone: str) -> None:
-    """
-    Garantiza que exista una conversación ABIERTA para este thread_id:
+async def ensure_conversation(thread_id: str, phone: str) -> dict:
+    """Garantiza una sesión abierta e informa si esta llamada la creó."""
+    async with async_session.begin() as session:
+        return await _ensure_conversation(session, thread_id, phone)
 
-      1. Cierra la sesión activa si expiró por TTL (updated_at antiguo).
-      2. Crea una sesión nueva si no hay ninguna activa.
-      3. Actualiza el heartbeat (updated_at) de la sesión activa.
 
-    Idempotente y seguro de llamar en cada mensaje entrante.
-    """
+async def _ensure_conversation(session, thread_id: str, phone: str) -> dict:
     thread_id = normalize_thread_id(thread_id)
+    params = {"tid": thread_id, "ttl": SESSION_TTL_HORAS, "phone": phone or ""}
 
-    async with async_session() as session:
-        # 1. Cerrar sesión activa si expiró por inactividad
-        await session.execute(
-            text("""
-                UPDATE conversations
-                SET closed_at = updated_at,
-                    status = 'closed'
-                WHERE thread_id = :tid
-                  AND closed_at IS NULL
-                  AND updated_at < now() - make_interval(hours => :ttl)
-            """),
-            {"tid": thread_id, "ttl": SESSION_TTL_HORAS},
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:tid, 0))"),
+        params,
+    )
+    previous = (await session.execute(text("""
+        SELECT id::text
+        FROM conversations
+        WHERE thread_id = :tid AND closed_at IS NULL
+    """), params)).scalar_one_or_none()
+
+    await session.execute(text("""
+        UPDATE conversations
+        SET closed_at = updated_at, status = 'closed'
+        WHERE thread_id = :tid
+          AND closed_at IS NULL
+          AND updated_at < now() - make_interval(hours => :ttl)
+    """), params)
+
+    created = (await session.execute(text("""
+        INSERT INTO conversations
+            (thread_id, channel, status, metadata, created_at, updated_at)
+        SELECT CAST(:tid AS text), 'wa', 'open',
+               jsonb_build_object('origen', 'wa_webhook',
+                                  'telefono', CAST(:phone AS text)),
+               now(), now()
+        WHERE NOT EXISTS (
+            SELECT 1 FROM conversations
+            WHERE thread_id = :tid AND closed_at IS NULL
         )
+        RETURNING id::text
+    """), params)).scalar_one_or_none()
 
-        # 2. Crear sesión nueva si no hay ninguna activa
-        await session.execute(
-            text("""
-                INSERT INTO conversations
-                    (thread_id, channel, status, metadata,
-                     created_at, updated_at)
-                SELECT
-                    CAST(:tid AS text), 'wa', 'open',
-                    jsonb_build_object('origen', 'wa_webhook',
-                                       'telefono', CAST(:phone AS text)),
-                    now(), now()
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM conversations
-                    WHERE thread_id = :tid AND closed_at IS NULL
-                )
-            """),
-            {"tid": thread_id, "phone": phone or ""},
+    active = (await session.execute(text("""
+        UPDATE conversations
+        SET updated_at = now(),
+            channel = CASE
+                WHEN channel IS NULL OR channel IN ('desconocido', 'sin_canal')
+                THEN 'wa'
+                ELSE channel
+            END
+        WHERE thread_id = :tid AND closed_at IS NULL
+        RETURNING id::text
+    """), params)).scalar_one()
+
+    return {
+        "conversation_id": active,
+        "previous_conversation_id": previous,
+        "opened_new_session": created is not None,
+    }
+
+
+async def _attribute_followup(session, tid, received, wamid, conversation):
+    result = await session.execute(text("""
+        WITH target AS (
+            SELECT f.id
+            FROM whatsapp_followups f
+            WHERE f.thread_id = :tid
+              AND f.sent_at IS NOT NULL
+              AND f.responded_at IS NULL
+              AND f.sent_at < :received
+              AND :received <= f.sent_at + interval '24 hours'
+            ORDER BY f.sent_at DESC, f.id DESC
+            LIMIT 1
+            FOR UPDATE
         )
+        UPDATE whatsapp_followups f
+        SET responded_at = now()
+        FROM target
+        WHERE f.id = target.id AND f.responded_at IS NULL
+        RETURNING f.id, f.session_id, f.attempt, f.kind, f.sent_at, f.responded_at
+    """), {"tid": tid, "received": received})
+    followup = result.mappings().one_or_none()
+    if followup is None:
+        return
 
-        # 3. Heartbeat: marcar la sesión activa como 'recién usada'
-        await session.execute(
-            text("""
-                UPDATE conversations
-                SET updated_at = now(),
-                    channel = CASE
-                        WHEN channel IS NULL
-                          OR channel IN ('desconocido', 'sin_canal')
-                        THEN 'wa'
-                        ELSE channel
-                    END
-                WHERE thread_id = :tid AND closed_at IS NULL
-            """),
-            {"tid": thread_id},
+    session_id = str(followup["session_id"])
+    followup_id = str(followup["id"])
+    audit_params = {
+        "tid": tid,
+        "sid": session_id,
+        "followup_id": followup_id,
+        "sent_at": followup["sent_at"],
+    }
+
+    # chain_next() puede haber incrementado el intento de la fila reutilizable.
+    sent_attempt = (await session.execute(text("""
+        SELECT (event->>'attempt')::integer
+        FROM conversations c
+        CROSS JOIN LATERAL jsonb_array_elements(
+            COALESCE(c.metadata->'followup_events', '[]'::jsonb)
+        ) AS events(event)
+        WHERE c.id::text = :sid AND c.thread_id = :tid
+          AND event->>'type' = 'followup_sent'
+          AND event->>'followup_id' = :followup_id
+          AND CAST(event->>'sent_at' AS timestamptz) = :sent_at
+        LIMIT 1
+    """), audit_params)).scalar_one_or_none()
+
+    reactivated = conversation["opened_new_session"]
+    events = [{
+        "type": "followup_responded",
+        "followup_id": followup_id,
+        "attempt": sent_attempt if sent_attempt is not None else followup["attempt"],
+        "response_wamid": wamid,
+        "responded_at": followup["responded_at"].isoformat(),
+        "session_id": session_id,
+        "reason": "inbound_after_followup",
+        "outcome": "reactivated" if reactivated else "responded",
+    }]
+    if reactivated:
+        events.append({
+            "type": "conversation_reactivated",
+            "followup_id": followup_id,
+            "response_wamid": wamid,
+            "previous_conversation_id": session_id,
+            "conversation_id": conversation["conversation_id"],
+        })
+
+    audit = await session.execute(text("""
+        UPDATE conversations
+        SET metadata = jsonb_set(
+            COALESCE(metadata, '{}'::jsonb),
+            '{followup_events}',
+            COALESCE(metadata->'followup_events', '[]'::jsonb)
+                || CAST(:events AS jsonb),
+            true
         )
-
-        await session.commit()
+        WHERE id::text = :sid AND thread_id = :tid
+        RETURNING id
+    """), {"tid": tid, "sid": session_id, "events": json.dumps(events)})
+    audit.scalar_one()
 
 
 async def register_message(message: WhatsAppMessage) -> str:
     tid = wa_thread_id(message.customer_phone)
+    received = meta_time(message.timestamp)
 
-    # 1) Conversación primero (con rotación de sesión por TTL).
-    #    Sin esto, insert_message() del agente podría insertar 0 filas
-    #    silenciosamente.
-    await ensure_conversation(tid, message.customer_phone)
-
-    # 2) Registrar el mensaje entrante (idempotente por whatsapp_message_id).
     stmt = (
         insert(MessageRecord)
         .values(
@@ -106,36 +181,44 @@ async def register_message(message: WhatsAppMessage) -> str:
             message_type=message.message_type,
             content=message.text,
             thread_id=tid,
-            meta_timestamp=meta_time(message.timestamp),
+            meta_timestamp=received,
         )
         .on_conflict_do_nothing(index_elements=["whatsapp_message_id"])
         .returning(MessageRecord.id)
     )
 
     async with async_session() as session:
+        conversation = await _ensure_conversation(session, tid, message.customer_phone)
         inserted = (await session.execute(stmt)).scalar_one_or_none()
-        if inserted is not None:
-            if is_optout(message.text):
-                await session.execute(text("""INSERT INTO whatsapp_followup_optouts(phone_number_id,customer_phone)
-                    VALUES (:pn,:phone) ON CONFLICT DO NOTHING"""), {"pn":message.phone_number_id,"phone":message.customer_phone})
-            await session.execute(text("""UPDATE whatsapp_followups SET status='cancelled',reason='new_inbound'
-                WHERE thread_id=:tid AND status='pending' AND source_wamid<>:wamid"""), {"tid":tid,"wamid":message.message_id})
-            await session.execute(text("""UPDATE whatsapp_followups SET responded_at=now()
-                WHERE thread_id=:tid AND status='sent' AND responded_at IS NULL
-                AND sent_at < :received AND :received <= sent_at + interval '24 hours'
-                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id::text=whatsapp_followups.session_id AND c.closed_at IS NULL)"""), {"tid":tid,"received":meta_time(message.timestamp)})
+        if inserted is None:
+            # Un webhook repetido tampoco debe renovar ni rotar la sesión.
+            await session.rollback()
+            result = await session.execute(
+                select(MessageRecord.status).where(
+                    MessageRecord.whatsapp_message_id == message.message_id
+                )
+            )
+            return result.scalar_one()
+
+        if is_optout(message.text):
+            await session.execute(text("""
+                INSERT INTO whatsapp_followup_optouts(phone_number_id, customer_phone)
+                VALUES (:pn, :phone)
+                ON CONFLICT DO NOTHING
+            """), {"pn": message.phone_number_id, "phone": message.customer_phone})
+
+        if received is not None:
+            await _attribute_followup(session, tid, received, message.message_id, conversation)
+
+        await session.execute(text("""
+            UPDATE whatsapp_followups
+            SET status = 'cancelled', reason = 'new_inbound'
+            WHERE thread_id = :tid AND status = 'pending' AND source_wamid <> :wamid
+        """), {"tid": tid, "wamid": message.message_id})
         await session.commit()
 
-        if inserted is not None:
-            logger.info("Mensaje nuevo registrado: %s", message.message_id)
-            return "new"
-
-        result = await session.execute(
-            select(MessageRecord.status).where(
-                MessageRecord.whatsapp_message_id == message.message_id
-            )
-        )
-        return result.scalar_one()
+    logger.info("Mensaje nuevo registrado: %s", message.message_id)
+    return "new"
 
 
 async def mark_processed(whatsapp_message_id: str) -> None:

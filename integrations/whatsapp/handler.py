@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, select, text as sql_text, update
 
 from agent_runtime import (
     AGENT_AVAILABLE, graph_config, in_executor,
@@ -150,7 +150,9 @@ async def process_message(msg: WhatsAppMessage) -> None:
     if not text:
         await send_text(wa_id, MSG_ONLY_TEXT)
     else:
-        reply = await run_agent(wa_id, text, msg.customer_name)
+        reply = await run_agent(
+            wa_id, text, msg.customer_name, inbound_message_id=msg.message_id,
+        )
         await _deliver(wa_id, reply)
         try:
             await schedule_followup(msg, reply)
@@ -174,7 +176,49 @@ async def _persist_content(message_id: str, content: str) -> None:
         logger.exception("No se pudo persistir la transcripción de %s", message_id)
 
 
-async def run_agent(wa_id: str, text: str, name: str | None) -> dict:
+async def _record_hitl_inbound(thread_id, inbound_message_id, interrupts) -> None:
+    interrupt_ids = [interrupt.id for interrupt in interrupts]
+    async with async_session.begin() as session:
+        result = await session.execute(
+            sql_text("""
+                UPDATE conversations c
+                SET metadata = jsonb_set(
+                    COALESCE(c.metadata, '{}'::jsonb),
+                    '{hitl_inbounds}',
+                    jsonb_build_object(
+                        CAST(:wamid AS text),
+                        jsonb_build_object('interrupt_ids', to_jsonb(CAST(:ids AS text[])))
+                    ) || COALESCE(c.metadata->'hitl_inbounds', '{}'::jsonb),
+                    true
+                )
+                WHERE c.id = (
+                    SELECT candidate.id
+                    FROM conversations candidate
+                    WHERE candidate.thread_id = :tid
+                      AND (
+                          candidate.closed_at IS NULL
+                          OR (candidate.metadata->'hitl_inbounds') ? CAST(:wamid AS text)
+                      )
+                    ORDER BY
+                        COALESCE(
+                            (candidate.metadata->'hitl_inbounds') ? CAST(:wamid AS text),
+                            false
+                        ) DESC,
+                        candidate.created_at DESC,
+                        candidate.id DESC
+                    LIMIT 1
+                )
+                RETURNING c.id
+            """),
+            {"tid": thread_id, "wamid": inbound_message_id, "ids": interrupt_ids},
+        )
+        if result.scalar_one_or_none() is None:
+            raise RuntimeError(f"No se pudo vincular el inbound HITL del hilo {thread_id}")
+
+
+async def run_agent(
+    wa_id: str, text: str, name: str | None, *, inbound_message_id: str | None = None,
+) -> dict:
     wa_id = _normalize_phone(wa_id)
 
     if not AGENT_AVAILABLE:
@@ -183,7 +227,10 @@ async def run_agent(wa_id: str, text: str, name: str | None) -> dict:
     thread_id = f"wa-{wa_id}"
     config = graph_config(thread_id, user_id=wa_id, channel="whatsapp")
 
-    if await in_executor(pending_interrupts, config):
+    pendings = await in_executor(pending_interrupts, config)
+    if pendings:
+        if inbound_message_id is not None:
+            await _record_hitl_inbound(thread_id, inbound_message_id, pendings)
         operator = _operator_number()
         if operator:
             await send_text(
@@ -320,9 +367,9 @@ async def _recover_pending() -> None:
             try:
                 await process_message(msg)
                 await mark_processed(msg.message_id)
-                logger.info("Reaper recuperó %s", row.whatsapp_message_id)
+                logger.info("Reaper recuperó %s", msg.message_id)
             except Exception as exc:
-                logger.exception("Reaper: sigue fallando %s", row.whatsapp_message_id)
+                logger.exception("Reaper: sigue fallando %s", msg.message_id)
 
                 if not _is_retryable(exc):
                     await _mark_dead_letter(
