@@ -398,8 +398,13 @@ def reagendar_evento(evento_id: str,
                        ANTICIPACION_MIN_DIAS)
         return None
     fin = nuevo_inicio + timedelta(minutes=DURACION_MIN)
-    body = {"start": {"dateTime": nuevo_inicio.isoformat(), "timeZone": str(TZ)},
-            "end": {"dateTime": fin.isoformat(), "timeZone": str(TZ)}}
+    body = {
+        "start": {"dateTime": nuevo_inicio.isoformat(), "timeZone": str(TZ)},
+        "end": {"dateTime": fin.isoformat(), "timeZone": str(TZ)},
+        "extendedProperties": {
+            "private": {"recordatorio_enviado": ""}  # limpia para permitir nuevo envío
+        },
+    }
     try:
         event = (_api_resource().events()
                  .patch(calendarId=CALENDAR_ID, eventId=evento_id,

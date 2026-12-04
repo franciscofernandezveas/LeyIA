@@ -22,6 +22,7 @@ import re
 import httpx
 
 from .config import ACCESS_TOKEN, API_VERSION, PHONE_NUMBER_ID
+from .normalizer import _normalize_phone
 
 logger = logging.getLogger("leyia-whatsapp")
 API_BASE = "https://graph.facebook.com"
@@ -259,6 +260,38 @@ async def send_text(to: str, body: str) -> None:
             "type": "text",
             "text": {"preview_url": False, "body": chunk},
         })
+
+
+async def send_template(
+    to: str,
+    template_name: str,
+    language_code: str = "es",
+    body_params: list[str] | None = None,
+) -> dict:
+    """Envía un template aprobado de Meta Cloud API con parámetros de body."""
+    to = _normalize_phone(to)
+
+    payload: dict = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to,
+        "type": "template",
+        "template": {
+            "name": template_name,
+            "language": {"code": language_code, "policy": "deterministic"},
+        },
+    }
+    if body_params:
+        payload["template"]["components"] = [{
+            "type": "body",
+            "parameters": [{"type": "text", "text": str(p)} for p in body_params],
+        }]
+
+    logger.info(
+        "[whatsapp] template '%s' a %s | params=%s",
+        template_name, to, body_params,
+    )
+    return await _post(payload)
 
 
 async def send_interactive(to: str, body: str, interactive: dict) -> dict:

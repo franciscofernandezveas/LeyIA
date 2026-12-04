@@ -868,17 +868,25 @@ async def lifespan(app: FastAPI):
     logger.info(f"🤖 agent_graph: {'OK' if AGENT_AVAILABLE else 'NO DISPONIBLE'}")
 
     from integrations.whatsapp.handler import reaper_loop
+    from integrations.whatsapp.followup_worker import followup_loop
+    from integrations.whatsapp.reminders import reminder_loop
+
     reaper = asyncio.create_task(reaper_loop())
     logger.info("🔄 Reaper de WhatsApp iniciado")
 
-    from integrations.whatsapp.followup_worker import followup_loop
     followups = asyncio.create_task(followup_loop())
+    logger.info("🔄 Followups de WhatsApp iniciados")
+
+    reminders = asyncio.create_task(reminder_loop())
+    logger.info("🔄 Recordatorios de citas iniciados")
+
     try:
         yield
     finally:
         reaper.cancel()
         followups.cancel()
-        await asyncio.gather(reaper, followups, return_exceptions=True)
+        reminders.cancel()
+        await asyncio.gather(reaper, followups, reminders, return_exceptions=True)
     logger.info("🛑 LeyIA API finalizada")
 
 app.router.lifespan_context = lifespan
