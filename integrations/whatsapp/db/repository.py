@@ -8,6 +8,7 @@ CONVERSATION_TTL_HORAS (default 24).
 import json
 import logging
 import os
+from datetime import datetime
 
 from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert
@@ -268,3 +269,112 @@ async def mark_processed(whatsapp_message_id: str) -> None:
             .values(status="processed")
         )
         await session.commit()
+
+
+# ---------------------------------------------------------------------------
+# RECORDATORIOS DE CITAS (public.reminders)
+# ---------------------------------------------------------------------------
+
+async def record_reminder_scheduled(
+    event_id: str,
+    customer_phone: str,
+    event_summary: str | None,
+    event_start: datetime | None,
+    template_name: str,
+    language_code: str,
+) -> bool:
+    """
+    Registra un recordatorio como 'scheduled'. Si ya existe un registro
+    exitoso o pendiente para el mismo event_id, devuelve False.
+    Si el registro previo está 'failed' y aún tiene reintentos, lo reactiva.
+    """
+    async with async_session() as session:
+        inserted = (await session.execute(text("""
+            INSERT INTO public.reminders (
+                event_id, customer_phone, event_summary, event_start,
+                template_name, language_code, status, retry_count,
+                max_retries, created_at, updated_at
+            ) VALUES (
+                :event_id, :phone, :summary, :start,
+                :template, :lang, 'scheduled', 0,
+                3, now(), now()
+            )
+            ON CONFLICT (event_id) DO NOTHING
+            RETURNING id::text
+        """), {
+            "event_id": event_id,
+            "phone": customer_phone,
+            "summary": event_summary,
+            "start": event_start,
+            "template": template_name,
+            "lang": language_code,
+        })).scalar_one_or_none()
+
+        if inserted is not None:
+            await session.commit()
+            return True
+
+        reactivated = (await session.execute(text("""
+            UPDATE public.reminders
+            SET status = 'scheduled',
+                retry_count = retry_count + 1,
+                updated_at = now()
+            WHERE event_id = :event_id
+              AND status = 'failed'
+              AND retry_count < max_retries
+            RETURNING id::text
+        """), {"event_id": event_id})).scalar_one_or_none()
+
+        await session.commit()
+        return reactivated is not None
+
+
+async def record_reminder_sent(
+    event_id: str,
+    provider_message_id: str | None,
+) -> None:
+    async with async_session() as session:
+        await session.execute(text("""
+            UPDATE public.reminders
+            SET status = 'sent',
+                sent_at = now(),
+                provider_message_id = :msg_id,
+                error_message = NULL,
+                updated_at = now()
+            WHERE event_id = :event_id
+        """), {
+            "event_id": event_id,
+            "msg_id": provider_message_id,
+        })
+        await session.commit()
+
+
+async def record_reminder_failed(
+    event_id: str,
+    error_message: str,
+) -> None:
+    async with async_session() as session:
+        await session.execute(text("""
+            UPDATE public.reminders
+            SET status = 'failed',
+                error_message = LEFT(:error, 500),
+                updated_at = now()
+            WHERE event_id = :event_id
+        """), {
+            "event_id": event_id,
+            "error": error_message,
+        })
+        await session.commit()
+
+
+async def get_reminder(event_id: str) -> dict | None:
+    async with async_session() as session:
+        row = (await session.execute(text("""
+            SELECT id::text as id, event_id, customer_phone, event_summary,
+                   event_start, template_name, language_code, status,
+                   retry_count, max_retries, sent_at, provider_message_id,
+                   error_message, created_at, updated_at
+            FROM public.reminders
+            WHERE event_id = :event_id
+        """), {"event_id": event_id})).mappings().one_or_none()
+        return dict(row) if row else None
