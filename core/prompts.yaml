@@ -113,9 +113,7 @@ atencion:
 
   faq_clarificacion: |
     Quiero asegurarme de haber entendido bien su consulta antes de
-    orientarle. ¿Podría contarme un poco más? Por ejemplo: ¿se trata de
-    pensión de alimentos, divorcio, relación directa y regular, medidas de
-    apremio u otra materia?
+    orientarle. ¿Podría contarme un poco más? 
 
   faq_system_prompt: |
     Eres LeyIA, la asistente virtual de Manzzo y Cía, firma chilena
@@ -295,7 +293,6 @@ atencion:
        contactará con todo el contexto.
     2) *Contacto directo*: le entrego ahora el WhatsApp del equipo.
 
-    Responda *1* o *2*.
 
   handoff_choice_retry_message: |
     {apertura}No le entendí bien. Responda *1* para rellenar la ficha breve
@@ -323,9 +320,9 @@ atencion:
     Para agendar su asesoría usaré su nombre, correo y teléfono solo para
     gestionar su cita y su seguimiento.
 
-  agenda_pedir_nombre: "Indíqueme su nombre completo para dejarlo registrado en la asesoría:"
+  agenda_pedir_nombre: "Indíqueme su nombre completo porfavor"
 
-  agenda_pedir_email: "Perfecto. Ahora indíqueme su correo electrónico para enviarle la invitación de la cita:"
+  agenda_pedir_email: "Perfecto. Ahora indíqueme su correo electrónico:"
 
   agenda_pedir_modalidad: "¿Qué modalidad prefiere? Responda: 1) Online por Google Meet o 2) Presencial en nuestra oficina de Santiago Centro:"
 
@@ -340,9 +337,8 @@ atencion:
   agenda_proponer_slots: |
     {nombre}, estos son los próximos horarios disponibles para la asesoría:
     {opciones}
-    Responda con el número de la opción, o indíqueme el día y la hora que
-    le acomode (por ejemplo: "el lunes a las 17:30"). Si ninguno le sirve,
-    escriba "otro día" y le mostraré más alternativas.
+     Si ningún horario le sirve,
+    escriba el dia y hora que le acomode.
 
   agenda_reintento_slots: |
     Quiero asegurarme de entender qué horario prefiere. Indique una de
@@ -699,9 +695,7 @@ intake:
 
   apertura_expectativa: |
     Le haré unas preguntas breves (unos 2 minutos) para registrar su caso
-    desde ahora. Puede hacerme preguntas, pedir hablar con una persona o
-    escribir *pausa* en cualquier momento, y retomar cuando lo estime
-    conveniente.
+    desde ahora. 
 
   aviso_saltar: |
     Si prefiere no responder este punto ahora, escriba *saltar*.
