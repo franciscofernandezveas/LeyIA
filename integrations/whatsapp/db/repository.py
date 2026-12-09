@@ -378,3 +378,54 @@ async def get_reminder(event_id: str) -> dict | None:
             WHERE event_id = :event_id
         """), {"event_id": event_id})).mappings().one_or_none()
         return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# BOOKINGS (public.bookings) — enriquecimiento de recordatorios
+# ---------------------------------------------------------------------------
+
+async def get_booking_by_event_id(event_id: str) -> dict | None:
+    """
+    Busca una booking por el ID base del evento de Calendar.
+    Los eventos recurrentes de Calendar traen IDs como:
+      'id_base_20261208T233000Z'
+    Se busca por la parte antes del primer '_' (el ID base).
+    """
+    base_id = event_id.split("_")[0] if "_" in event_id else event_id
+    async with async_session() as session:
+        row = (await session.execute(text("""
+            SELECT
+                id::text AS id,
+                thread_id,
+                cliente_nombre,
+                fecha,
+                hora_inicio,
+                hora_fin,
+                modalidad,
+                meet_link,
+                inicio_cita,
+                status,
+                cancelled_at,
+                notificado_whatsapp
+            FROM public.bookings
+            WHERE evento_id = :evento_id
+            ORDER BY created_at DESC
+            LIMIT 1
+        """), {"evento_id": base_id})).mappings().one_or_none()
+        return dict(row) if row else None
+
+
+async def mark_booking_notified(booking_id: str) -> None:
+    """
+    Refleja en public.bookings que se envió una notificación por WhatsApp.
+    Nota: este campo puede estar ya en true por el mensaje de confirmación
+    inicial; por eso NO se usa como filtro, solo como registro adicional.
+    """
+    async with async_session() as session:
+        await session.execute(text("""
+            UPDATE public.bookings
+            SET notificado_whatsapp = true,
+                updated_at = now()
+            WHERE id = CAST(:booking_id AS uuid)
+        """), {"booking_id": booking_id})
+        await session.commit()
